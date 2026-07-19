@@ -386,8 +386,13 @@ namespace NVorbis.Ogg
             _lastPagePacketCount = packetCount = _reader.PacketCount;
             _lastPageOverhead = pageOverhead = _reader.PageOverhead;
             _lastPageIndex = pageIndex;
-            // cache packets while the page is already loaded — avoids a second ReadPageAt in GetPagePackets
-            _cachedPagePackets = _reader.GetPackets();
+            // Don't materialize packets here.  ReadPageAt deliberately reads only the page header
+            // (see PageReader.ReadPageAt) so seek walks stay cheap; calling GetPackets() now would
+            // force a full page-body read on every page GetPage touches, including the metadata-only
+            // pages NormalizePacketIndex walks during a seek, which never consume packets.
+            // GetPagePackets materializes lazily on demand (and ReadPageAt short-circuits when the
+            // reader is still positioned on the page, so no body is read twice in the decode path).
+            _cachedPagePackets = null;
         }
 
         public void SetEndOfStream()

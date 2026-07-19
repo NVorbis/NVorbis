@@ -80,6 +80,14 @@ namespace NVorbis
                 {
                     // no audio pages; nothing to normalize
                 }
+                catch (System.IO.InvalidDataException)
+                {
+                    // The first data page is damaged/inconsistent (e.g. an unresolvable
+                    // continuation, so the seek probe can't walk it).  Don't fail construction
+                    // over it: 0.10.5 opened such streams and surfaced (or tolerated) the problem
+                    // later at read time, and we stay lenient to broken files here.  Leave
+                    // _granuleOffset at its default; the timeline offset falls out during decode.
+                }
             }
 
             _tags = new Lazy<ITagData>(() => new TagData(_vendor, _comments));
@@ -385,11 +393,18 @@ namespace NVorbis
                         // flagged during decode (HasAllPages was still false, so the normal EOS
                         // valid-length backoff in ReadNextPacket never ran) -- making the total
                         // emitted length depend on whether TotalSamples was queried first. Clamp
-                        // the drain to what's actually left. GetGranuleCount() (via TotalSamples)
-                        // is cheap here: reaching this branch means the provider already hit EOF,
-                        // so HasAllPages is already true and no extra I/O is triggered.
+                        // the drain to what's actually left.
+                        //
+                        // Only clamp once we're truly at EOS (_eosFound).  ReadNextPacket also
+                        // returns false for a *corrupt mid-stream packet* (DecodeNextPacket returns
+                        // null on a lead-1 bit or a failed mode.Decode) with EOS not set; there we
+                        // must NOT touch TotalSamples, because with HasAllPages still false it would
+                        // force GetPage(int.MaxValue) -- a full read to EOF, buffering the rest of
+                        // the stream on the first glitch.  At genuine EOS, GetNextPacket() has
+                        // returned null so _eosFound is set and HasAllPages is already true, making
+                        // GetGranuleCount() (via TotalSamples) cheap with no extra I/O.
                         long drainSpan = _prevPacketStop - _prevPacketStart;
-                        if (_packetProvider.CanSeek)
+                        if (_packetProvider.CanSeek && _eosFound)
                         {
                             var allowed = TotalSamples - (_currentPosition + count / _channels);
                             drainSpan = Math.Min(drainSpan, Math.Max(0, allowed));
@@ -652,8 +667,9 @@ namespace NVorbis
             ResetDecoder();
             _hasPosition = true;
 
-            long pos;
-            int rollForward;
+            long pos = 0;
+            int rollForward = 0;
+            var target = samplePosition + _granuleOffset;
             try
             {
                 // Seek to the packet whose granule range contains samplePosition, pre-rolling
@@ -661,16 +677,42 @@ namespace NVorbis
                 // to the first audio packet when samplePosition falls on the first data page
                 // (covers position 0 and the first ~block_size samples generically).
                 // _granuleOffset translates our 0-based position onto the stream's timeline.
-                pos = _packetProvider.SeekTo(samplePosition + _granuleOffset, 1, GetPacketGranules);
-                rollForward = (int)(samplePosition + _granuleOffset - pos);
+                pos = _packetProvider.SeekTo(target, 1, GetPacketGranules);
+                rollForward = (int)(target - pos);
             }
             catch (ArgumentOutOfRangeException)
             {
-                // the requested position is past the end of the stream
-                _currentPosition = _packetProvider.GetGranuleCount() - _granuleOffset;
-                _prevPacketStart = _prevPacketEnd = 0;
-                _eosFound = true;
-                return;
+                // The provider rejected the seek.  Two cases look alike here but aren't:
+                //   * the target is genuinely past the end -> stop, that's correct;
+                //   * the target is a valid interior position, but the one-packet pre-roll
+                //     couldn't be walked because it crosses a resync/continuation boundary on a
+                //     damaged or spliced stream -> keep playing.  Retry without the pre-roll so
+                //     decode resumes at the target (we lose only the overlap priming for that
+                //     first packet -- a tiny transient, not the rest of the stream).
+                // Only if that retry also fails do we treat the seek as reaching the end.
+                var recovered = false;
+                if (target < _packetProvider.GetGranuleCount())
+                {
+                    try
+                    {
+                        pos = _packetProvider.SeekTo(target, 0, GetPacketGranules);
+                        rollForward = (int)(target - pos);
+                        recovered = true;
+                    }
+                    catch (ArgumentOutOfRangeException)
+                    {
+                        // fall through to the end-of-stream handling below
+                    }
+                }
+
+                if (!recovered)
+                {
+                    // the requested position is past the end of the stream (or unrecoverable)
+                    _currentPosition = _packetProvider.GetGranuleCount() - _granuleOffset;
+                    _prevPacketStart = _prevPacketEnd = 0;
+                    _eosFound = true;
+                    return;
+                }
             }
 
             if (rollForward < 0)

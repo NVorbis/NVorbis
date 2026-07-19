@@ -28,8 +28,14 @@ namespace NVorbis
         {
             get
             {
-                var samples = _totalSamples;
-                var bits = _audioBits + _headerBits + _containerBits + _wasteBits;
+                // AddPacket runs on the decode thread; a monitoring/UI thread may read this
+                // concurrently.  Read each 64-bit accumulator via Volatile so a 32-bit runtime
+                // can't observe a torn (half-updated) value -- the same lock-free discipline the
+                // InstantBitRate slots use.  The five reads aren't a single atomic snapshot, but
+                // an at-most-one-packet skew only nudges an already-approximate bitrate.
+                var samples = Volatile.Read(ref _totalSamples);
+                var bits = Volatile.Read(ref _audioBits) + Volatile.Read(ref _headerBits)
+                    + Volatile.Read(ref _containerBits) + Volatile.Read(ref _wasteBits);
                 return samples > 0 ? (int)(((double)bits / samples) * _sampleRate) : 0;
             }
         }
@@ -46,13 +52,13 @@ namespace NVorbis
             }
         }
 
-        public long ContainerBits => _containerBits;
+        public long ContainerBits => Volatile.Read(ref _containerBits);
 
-        public long OverheadBits => _headerBits;
+        public long OverheadBits => Volatile.Read(ref _headerBits);
 
-        public long AudioBits => _audioBits;
+        public long AudioBits => Volatile.Read(ref _audioBits);
 
-        public long WasteBits => _wasteBits;
+        public long WasteBits => Volatile.Read(ref _wasteBits);
 
         public int PacketCount => _packetCount;
 
@@ -62,11 +68,11 @@ namespace NVorbis
             Volatile.Write(ref _packetSlot1, 0L);
             _packetIndex = 0;
             _packetCount = 0;
-            _audioBits = 0;
-            _totalSamples = 0;
-            _headerBits = 0;
-            _containerBits = 0;
-            _wasteBits = 0;
+            Volatile.Write(ref _audioBits, 0);
+            Volatile.Write(ref _totalSamples, 0);
+            Volatile.Write(ref _headerBits, 0);
+            Volatile.Write(ref _containerBits, 0);
+            Volatile.Write(ref _wasteBits, 0);
         }
 
         internal void SetSampleRate(int sampleRate)
@@ -79,11 +85,12 @@ namespace NVorbis
         {
             if (samples >= 0)
             {
-                // audio packet
-                _audioBits += bits;
-                _wasteBits += waste;
-                _containerBits += container;
-                _totalSamples += samples;
+                // audio packet -- single writer (decode thread), but store via Volatile so a
+                // concurrent reader on a 32-bit runtime can't tear these 64-bit accumulators.
+                Volatile.Write(ref _audioBits, _audioBits + bits);
+                Volatile.Write(ref _wasteBits, _wasteBits + waste);
+                Volatile.Write(ref _containerBits, _containerBits + container);
+                Volatile.Write(ref _totalSamples, _totalSamples + samples);
                 var slot = Pack(bits + waste, samples);
                 if (_packetIndex == 0)
                     Volatile.Write(ref _packetSlot0, slot);
@@ -96,9 +103,9 @@ namespace NVorbis
             else
             {
                 // header packet
-                _headerBits += bits;
-                _wasteBits += waste;
-                _containerBits += container;
+                Volatile.Write(ref _headerBits, _headerBits + bits);
+                Volatile.Write(ref _wasteBits, _wasteBits + waste);
+                Volatile.Write(ref _containerBits, _containerBits + container);
             }
         }
     }
