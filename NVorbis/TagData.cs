@@ -18,7 +18,8 @@ namespace NVorbis
             var tags = new Dictionary<string, IReadOnlyList<string>>();
             for (var i = 0; i < comments.Length; i++)
             {
-                var parts = comments[i].Split('=');
+                // Split on the FIRST '=' only; values may legitimately contain '=' (e.g. base64 padding).
+                var parts = comments[i].Split(new[] { '=' }, 2);
                 if (parts.Length == 1)
                 {
                     parts = new[] { parts[0], string.Empty };

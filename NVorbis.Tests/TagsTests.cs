@@ -159,6 +159,23 @@ namespace NVorbis.Tests
             Assert.Equal("VOCALS: Alice", tags.GetTagSingle("PERFORMER"));
         }
 
+        // Fixed defect: Split('=') split on EVERY '=', truncating any value that itself
+        // contained '=' (e.g. base64 padding) at the first one. Now splits on the first '=' only.
+        [Fact]
+        public void TagData_ValueContainingEquals_KeepsFullValue()
+        {
+            var tags = new TagData("vendor", new[] { "KEY=a=b=c" });
+            Assert.Equal("a=b=c", tags.GetTagSingle("KEY"));
+        }
+
+        [Fact]
+        public void TagData_ValueEndingWithEquals_KeepsTrailingEquals()
+        {
+            // base64-style padding
+            var tags = new TagData("vendor", new[] { "COVER=aGVsbG8=" });
+            Assert.Equal("aGVsbG8=", tags.GetTagSingle("COVER"));
+        }
+
         // Fixed defect: a key containing '[' with no closing ']' used to compute a negative
         // Substring length (bktIdx math assumed the bracket was always closed), throwing
         // ArgumentOutOfRangeException instead of just treating '[' as a literal character.
