@@ -29,7 +29,9 @@ namespace NVorbis
         // Timeline normalization: every public position/seek/total-samples computation subtracts this so
         // callers always see position 0 as the first decodable sample (streams needn't start at granule 0).
         // Part of the public-position API contract, not a local detail — any new position member must apply it.
-        private readonly long _granuleOffset;
+        // Resolved lazily: null until the first decoded packet exposing a granule (decode-path inversion) or
+        // the first seek/total-frames query (EnsureGranuleOffset walk) sets it. Forward-only streams pin it to 0.
+        private long? _granuleOffset;
         private bool _hasClipped;
         private bool _hasPosition;
         private bool _eosFound;
@@ -68,30 +70,29 @@ namespace NVorbis
                 throw GetInvalidStreamException(packet);
             }
 
-            if (_packetProvider.CanSeek)
-            {
-                try
-                {
-                    // Find where the stream's granule timeline starts.  Normally that's 0, but a
-                    // stream cut or captured mid-timeline starts later (issue #35); all positions
-                    // we report are normalized so the first decodable sample is position 0.
-                    // The provider is already positioned at the first audio packet, so this seek
-                    // doesn't change any state we care about.
-                    _granuleOffset = _packetProvider.SeekTo(0, 0, GetPacketGranules);
-                }
-                catch (ArgumentOutOfRangeException)
-                {
-                    // no audio pages; nothing to normalize
-                }
-                catch (System.IO.InvalidDataException)
-                {
-                    // The first data page is damaged/inconsistent (e.g. an unresolvable
-                    // continuation, so the seek probe can't walk it).  Don't fail construction
-                    // over it: 0.10.5 opened such streams and surfaced (or tolerated) the problem
-                    // later at read time, and we stay lenient to broken files here.  Leave
-                    // _granuleOffset at its default; the timeline offset falls out during decode.
-                }
-            }
+            // The stream's granule timeline needn't start at 0 (a stream cut or captured mid-timeline
+            // starts later -- issue #35); all reported positions subtract _granuleOffset so the first
+            // decodable sample is position 0.  Seekable streams resolve it lazily (EnsureGranuleOffset,
+            // or inline during decode -- no ctor seek); forward-only streams can't walk back, so they pin
+            // it to 0 as before.
+            _granuleOffset = _packetProvider.CanSeek ? (long?)null : 0L;
+
+            // The block sizes are loaded now, so hand the codec's granule-discrepancy policy to the
+            // container.  A positive discrepancy equal to (block1 - block0)/4 is the libvorbis long-block
+            // mis-count -- the seek target lands in the prior page's last packet.  Anything else is a
+            // genuine timeline gap the container resolves generically (we return null).  This is the only
+            // Vorbis knowledge that used to live in Ogg\PacketProvider.
+            //
+            // Snapshot the block sizes into locals (they are fixed once header processing has run) so the
+            // closure captures only those two ints, NOT `this`.  Otherwise the container would hold a
+            // back-reference to the decoder -- re-coupling the Ogg layer to its owner and anchoring the
+            // decoder's lifetime to the provider's, the exact dependency this refactor removes.
+            var block0 = _block0Size;
+            var block1 = _block1Size;
+            _packetProvider.GranuleDiscrepancyHandler = d =>
+                d.Diff == (block1 - block0) / 4 && d.TargetGranule <= d.CalculatedEndGranule
+                    ? new GranuleDiscrepancyResolution(-1, d.CalculatedEndGranule - d.PreviousPageLastPacketLength)
+                    : (GranuleDiscrepancyResolution?)null;
 
             _tags = new Lazy<ITagData>(() => new TagData(_vendor, _comments));
         }
@@ -423,7 +424,14 @@ namespace NVorbis
                     if (framePosition.HasValue && !_hasPosition)
                     {
                         _hasPosition = true;
-                        _currentPosition = framePosition.Value - _granuleOffset - (_prevPacketEnd - _prevPacketStart) - count / _channels;
+                        // Decode-first: if we reached audio without a prior seek/total-frames query, the
+                        // offset is still unresolved.  Invert the position math for free -- solve for the
+                        // offset that puts this first packet at position 0 -- instead of a separate walk.
+                        if (_granuleOffset == null)
+                        {
+                            _granuleOffset = Math.Max(0, framePosition.Value - _currentPosition - (_prevPacketEnd - _prevPacketStart) - count / _channels);
+                        }
+                        _currentPosition = framePosition.Value - _granuleOffset.Value - (_prevPacketEnd - _prevPacketStart) - count / _channels;
                     }
                 }
 
@@ -512,7 +520,15 @@ namespace NVorbis
             if (framePosition.HasValue && isEndOfStream)
             {
                 var actualEnd = _currentPosition + bufferedSamples + validLen - startIndex;
-                var diff = (int)(framePosition.Value - _granuleOffset - actualEnd);
+                // When EOS lands on the very first packet exposing a granule (a single-page stream), this
+                // backoff runs before the Read-path position pickup, so the offset may still be null.
+                // Resolve it here first, self-consistently (offset = granule - actualEnd), which makes diff
+                // 0 -- correct, since a start-decoded stream never overruns its own end.
+                if (_granuleOffset == null)
+                {
+                    _granuleOffset = Math.Max(0, framePosition.Value - actualEnd);
+                }
+                var diff = (int)(framePosition.Value - _granuleOffset.Value - actualEnd);
                 if (diff < 0)
                 {
                     validLen += diff;
@@ -672,9 +688,13 @@ namespace NVorbis
             ResetDecoder();
             _hasPosition = true;
 
+            // Resolve the timeline offset up front (cheap first-data-page walk if not already known; a
+            // no-op once set), so nothing below observes a null offset and no decode-from-0 is needed.
+            var granuleOffset = EnsureGranuleOffset();
+
             long pos = 0;
             int rollForward = 0;
-            var target = framePosition + _granuleOffset;
+            var target = framePosition + granuleOffset;
             try
             {
                 // Seek to the packet whose granule range contains framePosition, pre-rolling
@@ -713,7 +733,7 @@ namespace NVorbis
                 if (!recovered)
                 {
                     // the requested position is past the end of the stream (or unrecoverable)
-                    _currentPosition = _packetProvider.GetGranuleCount() - _granuleOffset;
+                    _currentPosition = _packetProvider.GetGranuleCount() - granuleOffset;
                     _prevPacketStart = _prevPacketEnd = 0;
                     _eosFound = true;
                     return;
@@ -725,7 +745,7 @@ namespace NVorbis
                 // The target falls in a granule hole -- a gap in the stream's timeline, e.g. a
                 // spliced stream (issue #39) -- so the provider gave us the first packet after
                 // the hole.  Snap forward to the first sample that actually exists.
-                framePosition = pos - _granuleOffset;
+                framePosition = pos - granuleOffset;
                 rollForward = 0;
             }
 
@@ -734,7 +754,7 @@ namespace NVorbis
             {
                 // we'll use this to force ReadSamples to fail to read
                 _eosFound = true;
-                if (_packetProvider.GetGranuleCount() - _granuleOffset != framePosition)
+                if (_packetProvider.GetGranuleCount() - granuleOffset != framePosition)
                 {
                     throw new InvalidOperationException("Could not read pre-roll packet!  Try seeking again prior to reading more samples.");
                 }
@@ -767,6 +787,36 @@ namespace NVorbis
 
             _prevPacketStart += rollForward;
             _currentPosition = framePosition;
+        }
+
+        private long EnsureGranuleOffset()
+        {
+            // Resolve the stream's start granule (issue #35) without decoding from position 0.  Only
+            // reachable when the provider can seek (forward-only pins the offset to 0 in the ctor); the
+            // decode path resolves it inline otherwise.  PacketProvider.SeekTo(0, 0, ...) returns the raw
+            // packet-start granule of the first audio packet and repositions there; clamp >= 0 (Vorbis has
+            // no formal begin-trim).  Cached, so this walk runs at most once.
+            if (_granuleOffset == null)
+            {
+                try
+                {
+                    _granuleOffset = Math.Max(0, _packetProvider.SeekTo(0, 0, GetPacketGranules));
+                }
+                catch (ArgumentOutOfRangeException)
+                {
+                    // no audio pages to locate; nothing to normalize (matches the old ctor seek)
+                    _granuleOffset = 0L;
+                }
+                catch (System.IO.InvalidDataException)
+                {
+                    // The first data page is damaged/inconsistent (e.g. an unresolvable continuation, so the
+                    // seek probe can't walk it).  0.10.5 opened such streams and surfaced/tolerated the
+                    // problem later at read time; stay lenient here too and pin the offset to 0 rather than
+                    // failing the seek/total-frames query (rc2 tolerated the same case at ctor time).
+                    _granuleOffset = 0L;
+                }
+            }
+            return _granuleOffset.Value;
         }
 
         private int GetPacketGranules(IPacket curPacket)
@@ -840,7 +890,15 @@ namespace NVorbis
         /// <summary>
         /// Gets the total number of frames (samples per channel) in the decoded stream.
         /// </summary>
-        public long TotalFrames => (_packetProvider ?? throw new ObjectDisposedException(nameof(StreamDecoder))).GetGranuleCount() - _granuleOffset;
+        public long TotalFrames
+        {
+            get
+            {
+                if (_packetProvider == null) throw new ObjectDisposedException(nameof(StreamDecoder));
+                // EnsureGranuleOffset is a no-op once resolved (and pinned to 0 for forward-only in the ctor).
+                return _packetProvider.GetGranuleCount() - EnsureGranuleOffset();
+            }
+        }
 
         /// <inheritdoc/>
         [Obsolete("Renamed to " + nameof(TotalFrames) + " to disambiguate frames from interleaved samples.")]

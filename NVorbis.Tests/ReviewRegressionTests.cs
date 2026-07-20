@@ -75,6 +75,13 @@ namespace NVorbis.Tests
                 GetGranuleCountCalls++;
                 return _inner.GetGranuleCount();
             }
+
+            // Forward to the inner provider so the decoder's discrepancy policy reaches the real seek path.
+            public Func<GranuleDiscrepancy, GranuleDiscrepancyResolution?> GranuleDiscrepancyHandler
+            {
+                get => _inner.GranuleDiscrepancyHandler;
+                set => _inner.GranuleDiscrepancyHandler = value;
+            }
         }
 
         // #4: a corrupt packet mid-stream makes ReadNextPacket return false with EOS unset.  The

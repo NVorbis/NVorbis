@@ -34,6 +34,10 @@ namespace NVorbis.Ogg
 
         public int StreamSerial { get; }
 
+        // Satisfies IPacketProvider; never invoked because this provider cannot seek (so the decoder
+        // pins its granule offset to 0 for forward-only streams).
+        public Func<GranuleDiscrepancy, GranuleDiscrepancyResolution?> GranuleDiscrepancyHandler { get; set; }
+
         public bool AddPage(byte[] buf, bool isResync)
         {
             if (((PageFlags)buf[5] & PageFlags.BeginningOfStream) != 0)
