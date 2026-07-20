@@ -85,6 +85,8 @@ namespace NVorbis.Tests
             public IPacket GetNextPacket() => _index < _packets.Count ? _packets[_index++] : null;
             public long SeekTo(long granulePos, int preRoll, GetPacketGranuleCount getPacketGranuleCount) =>
                 throw new NotSupportedException();
+            public long PeekTo(long granulePos, int preRoll, GetPacketGranuleCount getPacketGranuleCount) =>
+                throw new NotSupportedException();
             public long GetGranuleCount() => throw new NotSupportedException();
             public Func<GranuleDiscrepancy, GranuleDiscrepancyResolution?> GranuleDiscrepancyHandler { get; set; }
         }

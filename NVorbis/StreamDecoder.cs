@@ -35,6 +35,10 @@ namespace NVorbis
         private bool _hasClipped;
         private bool _hasPosition;
         private bool _eosFound;
+        // Raw granule of the last page-completing packet we've decoded.  Used only to bound the end-of-stream
+        // drain for forward-only streams, which can't query the container for the stream length (GetGranuleCount
+        // throws).  Monotonic stream fact, so it survives seeks/resets; null until the first granule is seen.
+        private long? _lastPageGranule;
 
         private float[][] _nextPacketBuf;
         private float[][] _prevPacketBuf;
@@ -395,25 +399,33 @@ namespace NVorbis
                     if (!ReadNextPacket(count / _channels, out var framePosition))
                     {
                         // Drain the current packet (the windowing will fade it out). Left
-                        // unclamped, this can emit past the stream's stated end when EOS wasn't
-                        // flagged during decode (HasAllPages was still false, so the normal EOS
-                        // valid-length backoff in ReadNextPacket never ran) -- making the total
-                        // emitted length depend on whether TotalFrames was queried first. Clamp
-                        // the drain to what's actually left.
+                        // unclamped, this can emit past the stream's stated end (the last packet's
+                        // total length includes the right-overlap tail that no next packet consumes),
+                        // making the emitted length depend on whether TotalFrames was queried first.
+                        // Clamp the drain so it stops at the stream's last page granule.
                         //
-                        // Only clamp once we're truly at EOS (_eosFound).  ReadNextPacket also
-                        // returns false for a *corrupt mid-stream packet* (DecodeNextPacket returns
-                        // null on a lead-1 bit or a failed mode.Decode) with EOS not set; there we
-                        // must NOT touch TotalFrames, because with HasAllPages still false it would
-                        // force GetPage(int.MaxValue) -- a full read to EOF, buffering the rest of
-                        // the stream on the first glitch.  At genuine EOS, GetNextPacket() has
-                        // returned null so _eosFound is set and HasAllPages is already true, making
-                        // GetGranuleCount() (via TotalFrames) cheap with no extra I/O.
+                        // Only clamp once we're truly at EOS (_eosFound): only then do we know where the
+                        // stream ends.  ReadNextPacket also returns false for a *corrupt mid-stream packet*
+                        // (DecodeNextPacket returns null on a lead-1 bit or a failed mode.Decode) with EOS
+                        // not set; there we must NOT touch TotalFrames, because with HasAllPages still false
+                        // it would force GetPage(int.MaxValue) -- a full read to EOF, buffering the rest of
+                        // the stream on the first glitch.
+                        //
+                        // Seekable streams read the authoritative end from the container (GetGranuleCount via
+                        // TotalFrames -- cheap here: at genuine EOS GetNextPacket() returned null so
+                        // HasAllPages is already true, no extra I/O).  Forward-only streams can't query that
+                        // at all, so they stop at the last page granule seen while decoding.
                         long drainSpan = _prevPacketStop - _prevPacketStart;
-                        if (_packetProvider.CanSeek && _eosFound)
+                        if (_eosFound)
                         {
-                            var allowed = TotalFrames - (_currentPosition + count / _channels);
-                            drainSpan = Math.Min(drainSpan, Math.Max(0, allowed));
+                            long? endPosition = _packetProvider.CanSeek
+                                ? TotalFrames
+                                : (_lastPageGranule.HasValue ? _lastPageGranule.Value - _granuleOffset.Value : (long?)null);
+                            if (endPosition.HasValue)
+                            {
+                                var allowed = endPosition.Value - (_currentPosition + count / _channels);
+                                drainSpan = Math.Min(drainSpan, Math.Max(0, allowed));
+                            }
                         }
                         _prevPacketEnd = _prevPacketStart + (int)drainSpan;
                     }
@@ -505,11 +517,17 @@ namespace NVorbis
             return idx;
         }
 
-        private bool ReadNextPacket(int bufferedSamples, out long? framePosition)
+        private bool ReadNextPacket(int bufferedSamples, out long? framePosition, bool emitFirstPacket = false)
         {
             // decode the next packet now so we can start overlapping with it
             var curPacket = DecodeNextPacket(out var startIndex, out var validLen, out var totalLen, out var isEndOfStream, out framePosition, out var bitsRead, out var bitsRemaining, out var containerOverheadBits);
             _eosFound |= isEndOfStream;
+            // Remember the newest page-completing granule so a forward-only drain knows where the stream ends
+            // (see the drain clamp in Read).  Granules are monotonic, so the latest is the furthest.
+            if (framePosition.HasValue)
+            {
+                _lastPageGranule = framePosition.Value;
+            }
             if (curPacket == null)
             {
                 _stats.AddPacket(0, bitsRead, bitsRemaining, containerOverheadBits);
@@ -544,8 +562,14 @@ namespace NVorbis
             }
             else if (_prevPacketBuf == null)
             {
-                // first packet, so it doesn't have any good data before the valid length
-                _prevPacketStart = validLen;
+                // Normally the first packet after a reset is pure MDCT priming for the packet that follows
+                // it, so it exposes no samples of its own (_prevPacketStart = validLen).  But a seek that
+                // could not pre-roll -- the preceding packet is across a resync boundary and genuinely
+                // unavailable -- makes the target itself the first packet, and dropping it would lose the
+                // audio at the seek point.  emitFirstPacket instead starts at the packet's valid index so
+                // its samples are emitted, accepting only the missing left overlap: the window tapers up
+                // from startIndex, so this is a short fade-in transient, not a click.
+                _prevPacketStart = emitFirstPacket ? startIndex : validLen;
             }
 
             // update stats
@@ -694,15 +718,21 @@ namespace NVorbis
 
             long pos = 0;
             int rollForward = 0;
+            var preRolled = true;
             var target = framePosition + granuleOffset;
             try
             {
                 // Seek to the packet whose granule range contains framePosition, pre-rolling
-                // one packet back so the MDCT overlap is valid.  PacketProvider.SeekTo clamps
+                // one packet back so the MDCT overlap is valid.  PacketProvider.SeekTo snaps
                 // to the first audio packet when framePosition falls on the first data page
                 // (covers position 0 and the first ~block_size samples generically).
                 // _granuleOffset translates our 0-based position onto the stream's timeline.
-                pos = _packetProvider.SeekTo(target, 1, GetPacketGranules);
+                //
+                // Clamp the returned start granule to >= 0: the container hands back the raw value, which
+                // can be slightly negative at begin-of-stream (block-size accounting); flooring it to 0 is
+                // Vorbis begin-of-stream normalization and must match _granuleOffset, or a seek to BOS rolls
+                // forward by |raw| and skips the first samples (issue #35).
+                pos = Math.Max(0, _packetProvider.SeekTo(target, 1, GetPacketGranules));
                 rollForward = (int)(target - pos);
             }
             catch (ArgumentOutOfRangeException)
@@ -710,18 +740,22 @@ namespace NVorbis
                 // The provider rejected the seek.  Two cases look alike here but aren't:
                 //   * the target is genuinely past the end -> stop, that's correct;
                 //   * the target is a valid interior position, but the one-packet pre-roll
-                //     couldn't be walked because it crosses a resync/continuation boundary on a
-                //     damaged or spliced stream -> keep playing.  Retry without the pre-roll so
-                //     decode resumes at the target (we lose only the overlap priming for that
-                //     first packet -- a tiny transient, not the rest of the stream).
+                //     couldn't be walked because its previous packet is across a resync boundary on a
+                //     damaged or spliced stream -> keep playing.  Pre-roll is a codec nicety the container
+                //     applies mechanically; when it can't (a genuine discontinuity, so no valid previous
+                //     packet exists to prime the overlap) the container throws and we retry without it,
+                //     positioned AT the target.  The target is then decoded as the first packet and emitted
+                //     with only a short fade-in transient (see preRolled/emitFirstPacket below), so we keep
+                //     the target's audio and land on the requested frame -- not skip a block.
                 // Only if that retry also fails do we treat the seek as reaching the end.
                 var recovered = false;
                 if (target < _packetProvider.GetGranuleCount())
                 {
                     try
                     {
-                        pos = _packetProvider.SeekTo(target, 0, GetPacketGranules);
+                        pos = Math.Max(0, _packetProvider.SeekTo(target, 0, GetPacketGranules));
                         rollForward = (int)(target - pos);
+                        preRolled = false;
                         recovered = true;
                     }
                     catch (ArgumentOutOfRangeException)
@@ -749,8 +783,9 @@ namespace NVorbis
                 rollForward = 0;
             }
 
-            // read the pre-roll packet
-            if (!ReadNextPacket(0, out _))
+            // read the pre-roll packet (skipped when we recovered without pre-roll: there is no preceding
+            // packet, so the target itself is the first packet and is read directly below)
+            if (preRolled && !ReadNextPacket(0, out _))
             {
                 // we'll use this to force ReadSamples to fail to read
                 _eosFound = true;
@@ -763,8 +798,10 @@ namespace NVorbis
                 return;
             }
 
-            // read the actual packet
-            if (!ReadNextPacket(0, out _))
+            // read the actual (target) packet.  When there was no pre-roll, this is the first packet, so
+            // emit its samples (with the fade-in transient) rather than treating it as pure priming; the
+            // rollForward math below then lands us on the requested frame within it.
+            if (!ReadNextPacket(0, out _, emitFirstPacket: !preRolled))
             {
                 ResetDecoder();
                 // we'll use this to force ReadSamples to fail to read
@@ -793,14 +830,17 @@ namespace NVorbis
         {
             // Resolve the stream's start granule (issue #35) without decoding from position 0.  Only
             // reachable when the provider can seek (forward-only pins the offset to 0 in the ctor); the
-            // decode path resolves it inline otherwise.  PacketProvider.SeekTo(0, 0, ...) returns the raw
-            // packet-start granule of the first audio packet and repositions there; clamp >= 0 (Vorbis has
-            // no formal begin-trim).  Cached, so this walk runs at most once.
+            // decode path resolves it inline otherwise.  PacketProvider.PeekTo(0, 0, ...) returns the first
+            // audio packet's RAW start granule WITHOUT moving the read cursor, so querying TotalFrames/
+            // TotalTime mid-decode no longer rewinds the provider and corrupts the next Read.  The container
+            // is codec-agnostic and can hand back a slightly negative start (block-size accounting); the
+            // >= 0 clamp is Vorbis begin-of-stream semantics and so lives here in the codec, applied at every
+            // point that consumes the raw granule (see SeekTo).  Cached, so this walk runs at most once.
             if (_granuleOffset == null)
             {
                 try
                 {
-                    _granuleOffset = Math.Max(0, _packetProvider.SeekTo(0, 0, GetPacketGranules));
+                    _granuleOffset = Math.Max(0, _packetProvider.PeekTo(0, 0, GetPacketGranules));
                 }
                 catch (ArgumentOutOfRangeException)
                 {

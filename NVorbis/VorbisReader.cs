@@ -352,10 +352,13 @@ namespace NVorbis
         /// </remarks>
         public int ReadSamples(float[] buffer, int offset, int count)
         {
-            // No channel alignment needed here: StreamDecoder.Read ignores any sub-channel
-            // remainder (its copy loop advances only while at least a full frame fits), so
-            // passing an unaligned count yields the same result.  Guard count > 0 so a zero or
-            // negative request returns 0 rather than throwing from the Span constructor.
+            // Align the count down to a whole number of frames.  StreamDecoder.Read already ignores a
+            // sub-channel remainder for *decoding*, so this doesn't change the samples returned -- but the
+            // alignment also keeps a count that overshoots the buffer by fewer than Channels floats (an
+            // unaligned request reaching just past the end) from throwing in the Span constructor: it aligns
+            // down to a valid length and returns a short read, as 0.10.x did.  Guard count > 0 so a zero,
+            // negative, or fully-aligned-away request returns 0 rather than throwing.
+            count -= count % _streamDecoder.Channels;
             if (count > 0)
             {
                 return _streamDecoder.Read(new Span<float>(buffer, offset, count));

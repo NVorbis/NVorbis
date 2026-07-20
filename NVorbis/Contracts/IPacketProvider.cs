@@ -91,6 +91,20 @@ namespace NVorbis.Contracts
         long SeekTo(long granulePos, int preRoll, GetPacketGranuleCount getPacketGranuleCount);
 
         /// <summary>
+        /// Determines the granule position that <see cref="SeekTo"/> would resolve for the requested position,
+        /// without changing the provider's current read position.
+        /// </summary>
+        /// <remarks>
+        /// Lets a caller learn a seek target's start granule -- e.g. resolving the stream's begin-of-stream
+        /// offset for a total-length or seek query -- without disturbing an in-progress sequential decode.
+        /// </remarks>
+        /// <param name="granulePos">The granule position to evaluate.</param>
+        /// <param name="preRoll">The number of packets to seek backward prior to the granule position.</param>
+        /// <param name="getPacketGranuleCount">A <see cref="GetPacketGranuleCount"/> delegate that returns the number of granules in the specified packet.</param>
+        /// <returns>The granule position at the start of the packet containing the requested position.</returns>
+        long PeekTo(long granulePos, int preRoll, GetPacketGranuleCount getPacketGranuleCount);
+
+        /// <summary>
         /// Gets the total number of granule available in the stream.
         /// </summary>
         long GetGranuleCount();

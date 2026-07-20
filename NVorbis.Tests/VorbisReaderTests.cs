@@ -45,6 +45,22 @@ namespace NVorbis.Tests
         }
 
         [Fact]
+        public void ReadSamples_ArrayCountOvershootsBufferByLessThanChannels_ShortReadsInsteadOfThrowing()
+        {
+            // #5: the array overload aligns count down to a whole frame before building the Span.  A request
+            // whose count reaches one float past the buffer (an overshoot smaller than a frame) must align
+            // down to a valid length and short-read, not throw ArgumentOutOfRangeException from the Span
+            // constructor -- the behavior 0.10.x had before the alignment was dropped.
+            using var reader = new VorbisReader(TestFile("3test.ogg"));
+            if (reader.Channels < 2) return; // a sub-channel overshoot only exists for multi-channel streams
+
+            var buffer = new float[reader.Channels * 5];
+            var read = reader.ReadSamples(buffer, 0, buffer.Length + 1);
+
+            Assert.InRange(read, 0, buffer.Length);
+        }
+
+        [Fact]
         public void ReadSamples_SpanLengthNotAligned_ClampsToFrameBoundary()
         {
             // A buffer one float over a frame boundary returns the same count

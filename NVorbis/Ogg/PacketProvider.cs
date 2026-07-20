@@ -17,9 +17,33 @@ namespace NVorbis.Ogg
         private Packet _lastPacket;
         private int _nextPacketPageIndex;
         private int _nextPacketPacketIndex;
-        private int _firstAudioPacketIndex;
+        // First audio packet index on the first data page: 1 if a previous logical packet spilled its tail
+        // onto that page (issue #37), else 0.  A stream constant derived from the page's continuation flag;
+        // computed lazily and cached so it is correct no matter which path needs it first -- the seek
+        // first-page shortcut OR a NormalizePacketIndex snap reached via a decode-then-seek (where the
+        // shortcut never ran, so this must not rely on the shortcut to have populated it).
+        private int? _firstAudioPacketIndex;
+        // Memoized raw start granule of the first fresh audio packet (a stream constant).  Computing it walks
+        // the first data page and decodes each packet's block-size header via getPacketGranuleCount, so cache
+        // it: a gapless loop that re-seeks to the start each iteration must not re-walk that page every time.
+        private long? _firstPageStartGranule;
 
         public bool CanSeek => true;
+
+        // Determines (once) the first fresh audio packet index on the first data page.  Reading the page's
+        // continuation flag is generic Ogg positioning, not codec knowledge.
+        private int FirstAudioPacketIndex
+        {
+            get
+            {
+                if (_firstAudioPacketIndex == null)
+                {
+                    _reader.GetPage(_reader.FirstDataPageIndex, out _, out _, out var isContinuation, out _, out _, out _);
+                    _firstAudioPacketIndex = isContinuation ? 1 : 0;
+                }
+                return _firstAudioPacketIndex.Value;
+            }
+        }
 
         public int StreamSerial { get; }
 
@@ -58,6 +82,34 @@ namespace NVorbis.Ogg
 
         public long SeekTo(long granulePos, int preRoll, GetPacketGranuleCount getPacketGranuleCount)
         {
+            var (resolvedGranulePos, pageIndex, packetIndex) = ResolveSeek(granulePos, preRoll, getPacketGranuleCount);
+
+            // Commit the resolved position as the new read cursor.
+            _lastPacket = null;
+            _pageIndex = pageIndex;
+            _packetIndex = packetIndex;
+            return resolvedGranulePos;
+        }
+
+        public long PeekTo(long granulePos, int preRoll, GetPacketGranuleCount getPacketGranuleCount)
+        {
+            // Identical resolution to SeekTo, but the read cursor (_pageIndex/_packetIndex/_lastPacket) is
+            // left untouched.  This lets the decoder learn a seek target's start granule -- e.g. resolving
+            // the stream's begin-of-stream offset for a TotalFrames or SeekTo query -- without repositioning
+            // the provider, which is what made querying TotalFrames mid-decode corrupt subsequent reads.
+            return ResolveSeek(granulePos, preRoll, getPacketGranuleCount).granulePos;
+        }
+
+        // Resolves the target page/packet and its start granule without mutating the read cursor.
+        //
+        // Deliberately takes no walk-spanning lock: the underlying page reads (_reader.GetPage /
+        // GetPagePackets) are each individually locked, so a PeekTo running alongside a realtime decode on
+        // another thread contends only per page and never blocks that decode for the whole walk while it
+        // waits for its next page.  A coarse lock here would risk an audio underrun.  Interleaving is safe
+        // because PeekTo leaves the cursor fields alone and every page read re-establishes the reader's
+        // position under its own lock.
+        private (long granulePos, int pageIndex, int packetIndex) ResolveSeek(long granulePos, int preRoll, GetPacketGranuleCount getPacketGranuleCount)
+        {
             if (_reader == null) throw new ObjectDisposedException(nameof(PacketProvider));
 
             int pageIndex = _reader.FindPage(granulePos);
@@ -77,11 +129,19 @@ namespace NVorbis.Ogg
                 // decides whether/how to normalize it (a stream cut or captured mid-broadcast
                 // needn't start at granule zero -- issue #35).
                 pageIndex = _reader.FirstDataPageIndex;
-                _reader.GetPage(pageIndex, out _, out _, out var isContinuation, out _, out _, out _);
-                _firstAudioPacketIndex = isContinuation ? 1 : 0;
-                var (startGps, startEndGP) = GetTargetPageInfo(pageIndex, _firstAudioPacketIndex, 0, getPacketGranuleCount);
-                granulePos = startGps.Length > _firstAudioPacketIndex ? startGps[_firstAudioPacketIndex] : startEndGP;
-                packetIndex = _firstAudioPacketIndex;
+                var firstAudioPacket = FirstAudioPacketIndex;
+                if (_firstPageStartGranule == null)
+                {
+                    var (startGps, startEndGP) = GetTargetPageInfo(pageIndex, firstAudioPacket, 0, getPacketGranuleCount);
+                    // Cache the RAW packet-start granule (it can be slightly negative from normal block-size
+                    // accounting across the first packet boundary).  The container stays codec-agnostic:
+                    // whether a negative start means "begins at 0" (Vorbis has no begin-trim) or a real
+                    // pre-skip is the codec's call, so the decoder does the >= 0 clamp -- see the comment
+                    // above and issue #35.
+                    _firstPageStartGranule = startGps.Length > firstAudioPacket ? startGps[firstAudioPacket] : startEndGP;
+                }
+                granulePos = _firstPageStartGranule.Value;
+                packetIndex = firstAudioPacket;
             }
             else
             {
@@ -93,10 +153,7 @@ namespace NVorbis.Ogg
                 }
             }
 
-            _lastPacket = null;
-            _pageIndex = pageIndex;
-            _packetIndex = packetIndex;
-            return granulePos;
+            return (granulePos, pageIndex, packetIndex);
         }
 
         private (long lastPageGranulePos, int lastPagePacketLength, int firstRealPacket) GetPreviousPageInfo(int pageIndex, GetPacketGranuleCount getPacketGranuleCount)
@@ -274,7 +331,7 @@ namespace NVorbis.Ogg
                 if (pgIdx <= firstDataPage)
                 {
                     pageIndex = firstDataPage;
-                    packetIndex = _firstAudioPacketIndex;
+                    packetIndex = FirstAudioPacketIndex;
                     return true;
                 }
 
