@@ -78,7 +78,7 @@ namespace NVorbis.Tests
         }
 
         // #4: a corrupt packet mid-stream makes ReadNextPacket return false with EOS unset.  The
-        // drain path must NOT query TotalSamples there -- with HasAllPages still false that forces
+        // drain path must NOT query TotalFrames there -- with HasAllPages still false that forces
         // GetPage(int.MaxValue), reading the whole remainder to EOF on the first glitch.
         [Fact]
         public void Read_MidStreamBadPacket_DoesNotForceReadToEof_AndKeepsPlaying()
@@ -125,7 +125,7 @@ namespace NVorbis.Tests
             {
                 var prov = new FaultInjectingPacketProvider(inner);
                 var decoder = new StreamDecoder(prov);
-                var total = decoder.TotalSamples;
+                var total = decoder.TotalFrames;
                 Assert.True(total > 4);
 
                 // Reject only the pre-rolled seek (preRoll > 0), as if its walk-back crossed a
@@ -139,7 +139,7 @@ namespace NVorbis.Tests
                 decoder.SeekTo(target, SeekOrigin.Begin);
 
                 // not stranded at EOS: a valid position and audio still decodes
-                Assert.InRange(decoder.SamplePosition, 0, total);
+                Assert.InRange(decoder.FramePosition, 0, total);
                 Assert.True(decoder.Read(new float[decoder.Channels * 128]) > 0,
                     "seek stranded the decoder at end-of-stream instead of recovering");
             }
