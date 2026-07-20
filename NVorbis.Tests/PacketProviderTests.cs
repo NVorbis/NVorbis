@@ -26,6 +26,7 @@ namespace NVorbis.Tests
             public int PageCount => 3;
             public bool HasAllPages => true;
             public long? MaxGranulePosition => 256;
+            public int LastPageFirstPacketLength => 1;
             public Contracts.IPacketProvider PacketProvider => null;
 
             public int FindPage(long granulePos) => 2;
@@ -90,6 +91,7 @@ namespace NVorbis.Tests
             public int PageCount => 2;
             public bool HasAllPages => true;
             public long? MaxGranulePosition => 100;
+            public int LastPageFirstPacketLength => 1;
             public Contracts.IPacketProvider PacketProvider => null;
 
             public int FindPage(long granulePos) => 1;
@@ -132,6 +134,7 @@ namespace NVorbis.Tests
             public int PageCount => 2;
             public bool HasAllPages => true;
             public long? MaxGranulePosition => 300;
+            public int LastPageFirstPacketLength => 1;
             public Contracts.IPacketProvider PacketProvider => null;
 
             public int FindPage(long granulePos) => 1;

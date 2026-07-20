@@ -49,6 +49,7 @@ namespace NVorbis.Tests
             public bool? IsResync => Current.IsResync;
             public bool IsContinued => Current.IsContinued;
             public int PageOverhead => Current.PageOverhead;
+            public int FirstPacketLength => Current.Packets is { Length: > 0 } p ? p[0].Length : 0;
             public long ContainerBits => 0;
             public long WasteBits => 0;
 

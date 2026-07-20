@@ -83,7 +83,10 @@ namespace NVorbis.Tests
                 [key0] = part0,
                 [key1] = part1,
             });
-            IPacket packet = new Packet(key0, new[] { key1 }, reader, part0);
+            IPacket packet = new Packet(key0, new[] { key1 }, part1.Length, reader, part0);
+
+            // total spans both parts up front, before any continuation body is read
+            Assert.Equal((part0.Length + part1.Length) * 8, packet.BitsRemaining);
 
             Assert.Equal(0xAAu, ReadByte(packet));
             Assert.Equal(0xBBu, ReadByte(packet));
@@ -107,7 +110,10 @@ namespace NVorbis.Tests
                 [key1] = part1,
                 [key2] = part2,
             });
-            IPacket packet = new Packet(key0, new[] { key1, key2 }, reader, part0);
+            IPacket packet = new Packet(key0, new[] { key1, key2 }, part1.Length + part2.Length, reader, part0);
+
+            // total spans all three parts up front, before any continuation body is read
+            Assert.Equal((part0.Length + part1.Length + part2.Length) * 8, packet.BitsRemaining);
 
             Assert.Equal(0x01u, ReadByte(packet));
             Assert.Equal(0x02u, ReadByte(packet));
@@ -127,13 +133,17 @@ namespace NVorbis.Tests
                 [key0] = part0,
                 [key1] = part1,
             });
-            IPacket packet = new Packet(key0, new[] { key1 }, reader, part0);
+            IPacket packet = new Packet(key0, new[] { key1 }, part1.Length, reader, part0);
 
             ReadByte(packet);
             ReadByte(packet);
             ReadByte(packet);
             ReadByte(packet);
+            Assert.Equal(0, packet.BitsRemaining);
+
+            // Reset must restore the full total, not a value that drifted while reading
             packet.Reset();
+            Assert.Equal((part0.Length + part1.Length) * 8, packet.BitsRemaining);
 
             Assert.Equal(0x11u, ReadByte(packet));
         }

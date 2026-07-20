@@ -30,6 +30,7 @@ namespace NVorbis.Ogg
             var isContinued = false;
 
             var size = 0;
+            var firstPktLen = -1;
             for (int i = 0, idx = 27; i < segCnt; i++, idx++)
             {
                 var seg = pageBuf[idx];
@@ -40,6 +41,7 @@ namespace NVorbis.Ogg
                     if (size > 0)
                     {
                         ++pktCnt;
+                        if (firstPktLen < 0) firstPktLen = size;
                     }
                     size = 0;
                 }
@@ -48,6 +50,8 @@ namespace NVorbis.Ogg
             {
                 isContinued = pageBuf[segCnt + 26] == 255;
                 ++pktCnt;
+                // whole page is a single (continued) packet: no segment < 255 ever closed packet[0]
+                if (firstPktLen < 0) firstPktLen = size;
             }
 
             StreamSerial = streamSerial ?? BitConverter.ToInt32(pageBuf, 14);
@@ -58,6 +62,7 @@ namespace NVorbis.Ogg
             IsResync = isResync;
             IsContinued = isContinued;
             PageOverhead = 27 + segCnt;
+            FirstPacketLength = firstPktLen < 0 ? 0 : firstPktLen;
             return (ushort)(PageOverhead + dataLen);
         }
 
@@ -213,6 +218,8 @@ namespace NVorbis.Ogg
         public bool IsContinued { get; private set; }
 
         public int PageOverhead { get; private set; }
+
+        public int FirstPacketLength { get; private set; }
 
         public Memory<byte>[] GetPackets()
         {

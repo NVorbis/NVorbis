@@ -20,6 +20,7 @@ namespace NVorbis.Ogg
         private bool _lastPageIsContinued;
         private int _lastPagePacketCount;
         private int _lastPageOverhead;
+        private int _lastPageFirstPacketLength;
 
         private Memory<byte>[] _cachedPagePackets;
 
@@ -404,6 +405,7 @@ namespace NVorbis.Ogg
             _lastPageIsContinued = isContinued = _reader.IsContinued;
             _lastPagePacketCount = packetCount = _reader.PacketCount;
             _lastPageOverhead = pageOverhead = _reader.PageOverhead;
+            _lastPageFirstPacketLength = _reader.FirstPacketLength;
             _lastPageIndex = pageIndex;
             // Don't materialize packets here.  ReadPageAt deliberately reads only the page header
             // (see PageReader.ReadPageAt) so seek walks stay cheap; calling GetPackets() now would
@@ -418,6 +420,8 @@ namespace NVorbis.Ogg
         {
             HasAllPages = true;
         }
+
+        public int LastPageFirstPacketLength => _lastPageFirstPacketLength;
 
         public int PageCount => _pageOffsets.Count;
 

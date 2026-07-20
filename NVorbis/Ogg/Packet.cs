@@ -14,8 +14,8 @@ namespace NVorbis.Ogg
         private readonly int _firstPart;
         private readonly int[] _extraParts;
         private readonly int _partCount;
+        private readonly int _totalBits;
         private readonly IPacketReader _packetReader;
-        int _dataCount;
         Memory<byte> _data;
         int _dataIndex;
         int _dataOfs;
@@ -24,22 +24,28 @@ namespace NVorbis.Ogg
         {
             _firstPart = firstPart;
             _partCount = 1;
+            _totalBits = initialData.Length * 8;
             _packetReader = packetReader;
             _data = initialData;
         }
 
-        internal Packet(int firstPart, int[] extraParts, IPacketReader packetReader, Memory<byte> initialData)
+        // continuationDataBytes: total byte length of the packet's portions on the continuation pages
+        // (extraParts). Passed in because those page bodies aren't materialized at construction, so
+        // TotalBits can't be summed from _data alone — the earlier (_dataCount + _data.Length) form
+        // underreported until every part had been read.
+        internal Packet(int firstPart, int[] extraParts, int continuationDataBytes, IPacketReader packetReader, Memory<byte> initialData)
         {
             _firstPart = firstPart;
             _extraParts = extraParts;
             _partCount = 1 + extraParts.Length;
+            _totalBits = (initialData.Length + continuationDataBytes) * 8;
             _packetReader = packetReader;
             _data = initialData;
         }
 
         private int GetPart(int index) => index == 0 ? _firstPart : _extraParts[index - 1];
 
-        protected override int TotalBits => (_dataCount + _data.Length) * 8;
+        protected override int TotalBits => _totalBits;
 
         protected override int ReadNextByte()
         {
@@ -50,7 +56,6 @@ namespace NVorbis.Ogg
             if (++_dataOfs == _data.Length)
             {
                 _dataOfs = 0;
-                _dataCount += _data.Length;
                 if (++_dataIndex < _partCount)
                 {
                     _data = _packetReader.GetPacketData(GetPart(_dataIndex));
@@ -67,7 +72,7 @@ namespace NVorbis.Ogg
         // Bulk equivalent of ReadNextByte for the bit-reader refill: copies whole runs with a single
         // _data.Span materialization per part instead of rebuilding the span for every byte, crossing
         // part (page) boundaries as needed. Field bookkeeping stays byte-identical to ReadNextByte, so
-        // TotalBits and a later ReadNextByte on the cold skip path see a consistent position.
+        // a later ReadNextByte on the cold skip path sees a consistent position.
         protected override int FetchBytes(Span<byte> destination)
         {
             int written = 0;
@@ -86,7 +91,6 @@ namespace NVorbis.Ogg
                 if (_dataOfs == _data.Length)
                 {
                     _dataOfs = 0;
-                    _dataCount += _data.Length;
                     if (++_dataIndex < _partCount)
                     {
                         _data = _packetReader.GetPacketData(GetPart(_dataIndex));

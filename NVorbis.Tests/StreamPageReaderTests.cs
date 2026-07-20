@@ -23,6 +23,7 @@ namespace NVorbis.Tests
             public bool? IsResync => false;
             public bool IsContinued => false;
             public int PageOverhead => 27;
+            public int FirstPacketLength => 2;
             public long ContainerBits => 0;
             public long WasteBits => 0;
 

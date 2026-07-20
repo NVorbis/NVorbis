@@ -418,6 +418,7 @@ namespace NVorbis.Ogg
             bool isFirstPacket;
             var finalPage = pageIndex;
             int[] extraParts = null;
+            int extraDataBytes = 0;
 
             if (isContinued && packetIndex == packetCount - 1)
             {
@@ -454,9 +455,12 @@ namespace NVorbis.Ogg
                         isContinued = false;
                     }
 
-                    // track the continuation page
+                    // track the continuation page and its contribution to the packet's total length.
+                    // The continued portion is always packet[0] of the continuation page, whose byte
+                    // length GetPage just derived from the segment table (no page-body read).
                     if (extraList == null) extraList = new List<int>();
                     extraList.Add(contPageIdx << 8);
+                    extraDataBytes += _reader.LastPageFirstPacketLength;
                 }
 
                 extraParts = extraList?.ToArray();
@@ -475,7 +479,7 @@ namespace NVorbis.Ogg
 
             // create the packet instance — avoid List<int> allocation for the common single-page case
             var packet = extraParts != null
-                ? new Packet(firstPart, extraParts, this, firstPacketData)
+                ? new Packet(firstPart, extraParts, extraDataBytes, this, firstPacketData)
                 : new Packet(firstPart, this, firstPacketData);
             packet.IsResync = isResync;
 
