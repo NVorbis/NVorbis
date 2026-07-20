@@ -53,7 +53,12 @@ namespace NVorbis.Tests
 
             public bool CanSeek => _inner.CanSeek;
             public int StreamSerial => _inner.StreamSerial;
+            public int CurrentPage => _inner.CurrentPage;
+            public int CurrentPacket => _inner.CurrentPacket;
             public IPacket PeekNextPacket() => _inner.PeekNextPacket();
+
+            // Injects a fault into the codec-driven begin-of-stream peek (the ctor's offset resolution).
+            public Func<int, int, GetPacketGranuleCount, long> PeekToPacketOverride;
 
             public IPacket GetNextPacket()
             {
@@ -71,13 +76,21 @@ namespace NVorbis.Tests
                     ? SeekToOverride(granulePos, preRoll, getPacketGranuleCount)
                     : _inner.SeekTo(granulePos, preRoll, getPacketGranuleCount);
 
-            // PeekTo is now the decoder's begin-of-stream probe (EnsureGranuleOffset); route it through the
-            // same fault-injection hook so a test can reject/damage the probe, but default to the inner
-            // provider's non-mutating peek.
             public long PeekTo(long granulePos, int preRoll, GetPacketGranuleCount getPacketGranuleCount) =>
                 SeekToOverride != null
                     ? SeekToOverride(granulePos, preRoll, getPacketGranuleCount)
                     : _inner.PeekTo(granulePos, preRoll, getPacketGranuleCount);
+
+            public void SeekTo(int pageIndex, int packetIndex) =>
+                _inner.SeekTo(pageIndex, packetIndex);
+
+            public void SetContentStart(int pageIndex, int packetIndex) =>
+                _inner.SetContentStart(pageIndex, packetIndex);
+
+            public long PeekTo(int pageIndex, int packetIndex, GetPacketGranuleCount getPacketGranuleCount) =>
+                PeekToPacketOverride != null
+                    ? PeekToPacketOverride(pageIndex, packetIndex, getPacketGranuleCount)
+                    : _inner.PeekTo(pageIndex, packetIndex, getPacketGranuleCount);
 
             public long GetGranuleCount()
             {
@@ -249,30 +262,55 @@ namespace NVorbis.Tests
             return frames;
         }
 
-        // #9: the granule-offset probe must not fail if the first data page is damaged (provider throws
-        // InvalidDataException); 0.10.5 opened such streams and tolerated the problem later.  The offset is
-        // now resolved lazily -- the constructor no longer probes -- so this drives the resolution the way
-        // real callers do: a TotalFrames query runs EnsureGranuleOffset -> PeekTo(0, 0).  The exception must
-        // be swallowed (offset pinned to 0), not surface, and the stream must stay usable.
+        // Codec-driven begin-of-stream: after consuming the header packets the provider cursor sits on the
+        // first audio packet; CurrentPage/CurrentPacket expose it, PeekTo(page,packet) reads its start granule
+        // without moving, and SeekTo(page,packet) returns to it -- the container never infers where audio
+        // begins.
         [Fact]
-        public void EnsureGranuleOffset_ProbeThrowsInvalidData_IsTolerated_AndStreamIsUsable()
+        public void CurrentPagePacket_ExposeCursor_AndPagePacketSeekReturnsToIt()
+        {
+            var provider = GetRealPacketProvider("3test.ogg", out var cr);
+            using (cr)
+            {
+                // consume the three Vorbis headers; the cursor then sits on the first audio packet
+                for (var i = 0; i < 3; i++) provider.GetNextPacket().Done();
+                var page = provider.CurrentPage;
+                var packet = provider.CurrentPacket;
+                Assert.True(page >= 0 && packet >= 0);
+
+                // PeekTo(page, packet) must not move the cursor
+                provider.PeekTo(page, packet, _ => 0);
+                Assert.Equal(page, provider.CurrentPage);
+                Assert.Equal(packet, provider.CurrentPacket);
+
+                // advance, then SeekTo(page, packet) must reposition back exactly to the captured position
+                provider.GetNextPacket().Done();
+                provider.GetNextPacket().Done();
+                provider.SeekTo(page, packet);
+                Assert.Equal(page, provider.CurrentPage);
+                Assert.Equal(packet, provider.CurrentPacket);
+            }
+        }
+
+        // #9: the begin-of-stream offset probe must not fail construction if the first data page is damaged
+        // (provider throws InvalidDataException); 0.10.5 opened such streams and tolerated the problem later.
+        // The constructor now resolves the offset eagerly via PeekTo(firstAudioPage, firstAudioPacket); the
+        // exception must be swallowed there (offset pinned to 0), not surface, and the stream must stay usable.
+        [Fact]
+        public void GranuleOffsetProbeThrowsInvalidData_IsTolerated_AndStreamIsUsable()
         {
             var inner = GetRealPacketProvider("3test.ogg", out var cr);
             using (cr)
             {
                 var prov = new FaultInjectingPacketProvider(inner)
                 {
-                    // the begin-of-stream probe (g == 0) hits a "damaged first page"; other seeks pass through
-                    SeekToOverride = (g, preRoll, f) =>
-                        g == 0
-                            ? throw new InvalidDataException("damaged first data page")
-                            : inner.SeekTo(g, preRoll, f)
+                    // the ctor's begin-of-stream peek hits a "damaged first page"
+                    PeekToPacketOverride = (page, packet, f) => throw new InvalidDataException("damaged first data page")
                 };
 
-                var decoder = new StreamDecoder(prov);
+                var decoder = new StreamDecoder(prov); // must not throw: the probe fault is swallowed, offset -> 0
+                Assert.NotNull(decoder);
 
-                // Querying total frames drives EnsureGranuleOffset -> PeekTo(0, 0); the InvalidDataException
-                // must be swallowed (offset pinned to 0) rather than surfacing from the getter.
                 var total = decoder.TotalFrames;
                 Assert.True(total > 0);
 

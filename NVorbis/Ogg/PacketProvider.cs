@@ -17,31 +17,28 @@ namespace NVorbis.Ogg
         private Packet _lastPacket;
         private int _nextPacketPageIndex;
         private int _nextPacketPacketIndex;
-        // First audio packet index on the first data page: 1 if a previous logical packet spilled its tail
-        // onto that page (issue #37), else 0.  A stream constant derived from the page's continuation flag;
-        // computed lazily and cached so it is correct no matter which path needs it first -- the seek
-        // first-page shortcut OR a NormalizePacketIndex snap reached via a decode-then-seek (where the
-        // shortcut never ran, so this must not rely on the shortcut to have populated it).
-        private int? _firstAudioPacketIndex;
-        // Memoized raw start granule of the first fresh audio packet (a stream constant).  Computing it walks
-        // the first data page and decodes each packet's block-size header via getPacketGranuleCount, so cache
-        // it: a gapless loop that re-seeks to the start each iteration must not re-walk that page every time.
-        private long? _firstPageStartGranule;
+        // Begin-of-stream anchor: the (page, packet) where decodable content starts.  The codec declares it
+        // explicitly via SetContentStart -- it captures the position from CurrentPage/CurrentPacket right after
+        // consuming its header packets.  The container never INFERS where content begins from page flags;
+        // "how many non-content packets precede content" is codec knowledge.
+        private int? _contentStartPage;
+        private int? _contentStartPacket;
 
         public bool CanSeek => true;
 
-        // Determines (once) the first fresh audio packet index on the first data page.  Reading the page's
-        // continuation flag is generic Ogg positioning, not codec knowledge.
-        private int FirstAudioPacketIndex
+        public int CurrentPage => _pageIndex;
+
+        public int CurrentPacket => _packetIndex;
+
+        // The first-page shortcut and the NormalizePacketIndex snap both anchor at the content start, which only
+        // the codec can identify.  It must have declared it (SetContentStart) before any seek that reaches the
+        // first data page; a decoder does so up front, in its constructor.
+        private void RequireContentStart()
         {
-            get
+            if (_contentStartPacket == null)
             {
-                if (_firstAudioPacketIndex == null)
-                {
-                    _reader.GetPage(_reader.FirstDataPageIndex, out _, out _, out var isContinuation, out _, out _, out _);
-                    _firstAudioPacketIndex = isContinuation ? 1 : 0;
-                }
-                return _firstAudioPacketIndex.Value;
+                throw new InvalidOperationException(
+                    "Begin-of-stream anchor not established: the codec must declare the content start (SetContentStart) before seeking to the stream start by granule position.");
             }
         }
 
@@ -100,6 +97,48 @@ namespace NVorbis.Ogg
             return ResolveSeek(granulePos, preRoll, getPacketGranuleCount).granulePos;
         }
 
+        public void SeekTo(int pageIndex, int packetIndex)
+        {
+            if (_reader == null) throw new ObjectDisposedException(nameof(PacketProvider));
+
+            // Pure reposition: the caller gave an exact packet it knows is valid, so don't validate it,
+            // compute its granule, or touch the content-start anchor (that is SetContentStart's job).  This
+            // keeps a repeated seek-to-start (a gapless loop) from re-walking the first data page.
+            _lastPacket = null;
+            _pageIndex = pageIndex;
+            _packetIndex = packetIndex;
+        }
+
+        public long PeekTo(int pageIndex, int packetIndex, GetPacketGranuleCount getPacketGranuleCount)
+        {
+            if (_reader == null) throw new ObjectDisposedException(nameof(PacketProvider));
+
+            return ResolvePacketStartGranule(pageIndex, packetIndex, getPacketGranuleCount);
+        }
+
+        // The codec declares where content begins explicitly; the container never infers it.  The first-page
+        // shortcut and NormalizePacketIndex snap read this anchor back and require it to have been set.
+        public void SetContentStart(int pageIndex, int packetIndex)
+        {
+            if (_reader == null) throw new ObjectDisposedException(nameof(PacketProvider));
+
+            _contentStartPage = pageIndex;
+            _contentStartPacket = packetIndex;
+        }
+
+        // Start granule of the begin-of-stream (page, packet).  The accounting starts fresh on this page --
+        // there's no preceding audio page to carry a continued-packet length from -- so firstRealPacket comes
+        // from the page's own continuation flag (generic Ogg positioning: is packet 0 a continuation-tail?)
+        // and lastPagePacketLength is 0.  packetIndex (the codec's first audio packet) selects the result, so
+        // audio needn't be the first non-continuation packet.
+        private long ResolvePacketStartGranule(int pageIndex, int packetIndex, GetPacketGranuleCount getPacketGranuleCount)
+        {
+            _reader.GetPage(pageIndex, out _, out _, out var isContinuation, out _, out _, out _);
+            var firstRealPacket = isContinuation ? 1 : 0;
+            var (gps, endGP) = GetTargetPageInfo(pageIndex, firstRealPacket, 0, getPacketGranuleCount);
+            return packetIndex < gps.Length ? gps[packetIndex] : endGP;
+        }
+
         // Resolves the target page/packet and its start granule without mutating the read cursor.
         //
         // Deliberately takes no walk-spanning lock: the underlying page reads (_reader.GetPage /
@@ -117,31 +156,18 @@ namespace NVorbis.Ogg
 
             if (pageIndex <= _reader.FirstDataPageIndex)
             {
-                // We are on the very first audio page (or somehow before it). There is no
-                // preceding audio page to validate granule positions against, so skip the
-                // complex FindPacket logic and snap directly to the stream beginning.
-                //
-                // If a packet from the previous logical grouping spilled its tail onto this
-                // page (the page's continuation flag is set -- issue #37), packet 0 completes
-                // that spill and the first fresh audio packet is index 1.  Reading the
-                // continuation flag is generic Ogg page positioning, not codec knowledge.  We
-                // return the raw packet-start granule of that first fresh packet; the codec
-                // decides whether/how to normalize it (a stream cut or captured mid-broadcast
-                // needn't start at granule zero -- issue #35).
-                pageIndex = _reader.FirstDataPageIndex;
-                var firstAudioPacket = FirstAudioPacketIndex;
-                if (_firstPageStartGranule == null)
-                {
-                    var (startGps, startEndGP) = GetTargetPageInfo(pageIndex, firstAudioPacket, 0, getPacketGranuleCount);
-                    // Cache the RAW packet-start granule (it can be slightly negative from normal block-size
-                    // accounting across the first packet boundary).  The container stays codec-agnostic:
-                    // whether a negative start means "begins at 0" (Vorbis has no begin-trim) or a real
-                    // pre-skip is the codec's call, so the decoder does the >= 0 clamp -- see the comment
-                    // above and issue #35.
-                    _firstPageStartGranule = startGps.Length > firstAudioPacket ? startGps[firstAudioPacket] : startEndGP;
-                }
-                granulePos = _firstPageStartGranule.Value;
-                packetIndex = firstAudioPacket;
+                // We are on the very first audio page (or somehow before it). There is no preceding audio
+                // page to validate granule positions against, so skip the complex FindPacket logic and anchor
+                // at the stream's content start.  That packet is the codec-declared begin-of-stream anchor
+                // (issue #37: a header tail may occupy packet 0, so audio needn't be index 0); the container
+                // never guesses it from page flags and throws if the codec never declared it.  The raw start
+                // granule is returned as-is -- it can be slightly negative from block-size accounting -- and
+                // the codec decides whether that means "begins at 0" (Vorbis has no begin-trim) or a real
+                // pre-skip (issue #35).
+                RequireContentStart();
+                granulePos = ResolvePacketStartGranule(_contentStartPage.Value, _contentStartPacket.Value, getPacketGranuleCount);
+                pageIndex = _contentStartPage.Value;
+                packetIndex = _contentStartPacket.Value;
             }
             else
             {
@@ -330,8 +356,9 @@ namespace NVorbis.Ogg
                 // GetPage throws on a negative index; the bound makes it an O(1) snap.
                 if (pgIdx <= firstDataPage)
                 {
-                    pageIndex = firstDataPage;
-                    packetIndex = FirstAudioPacketIndex;
+                    RequireContentStart();
+                    pageIndex = _contentStartPage.Value;
+                    packetIndex = _contentStartPacket.Value;
                     return true;
                 }
 

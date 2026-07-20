@@ -36,10 +36,15 @@ namespace NVorbis.Tests
         {
             public bool CanSeek => false;
             public int StreamSerial => 1;
+            public int CurrentPage => 0;
+            public int CurrentPacket => 0;
             public Contracts.IPacket GetNextPacket() => null;
             public Contracts.IPacket PeekNextPacket() => null;
             public long SeekTo(long granulePos, int preRoll, Contracts.GetPacketGranuleCount getPacketGranuleCount) => 0;
             public long PeekTo(long granulePos, int preRoll, Contracts.GetPacketGranuleCount getPacketGranuleCount) => 0;
+            public void SeekTo(int pageIndex, int packetIndex) { }
+            public long PeekTo(int pageIndex, int packetIndex, Contracts.GetPacketGranuleCount getPacketGranuleCount) => 0;
+            public void SetContentStart(int pageIndex, int packetIndex) { }
             public long GetGranuleCount() => 0;
             public Func<Contracts.GranuleDiscrepancy, Contracts.GranuleDiscrepancyResolution?> GranuleDiscrepancyHandler { get; set; }
         }

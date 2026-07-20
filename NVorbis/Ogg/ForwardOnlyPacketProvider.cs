@@ -34,6 +34,11 @@ namespace NVorbis.Ogg
 
         public int StreamSerial { get; }
 
+        // Position introspection/seeking isn't supported: this provider streams forward and can't seek, so the
+        // decoder pins its granule offset to 0 and never queries these.
+        public int CurrentPage => throw new NotSupportedException();
+        public int CurrentPacket => throw new NotSupportedException();
+
         // Satisfies IPacketProvider; never invoked because this provider cannot seek (so the decoder
         // pins its granule offset to 0 for forward-only streams).
         public Func<GranuleDiscrepancy, GranuleDiscrepancyResolution?> GranuleDiscrepancyHandler { get; set; }
@@ -322,5 +327,8 @@ namespace NVorbis.Ogg
         long Contracts.IPacketProvider.GetGranuleCount() => throw new NotSupportedException();
         long Contracts.IPacketProvider.SeekTo(long granulePos, int preRoll, GetPacketGranuleCount getPacketGranuleCount) => throw new NotSupportedException();
         long Contracts.IPacketProvider.PeekTo(long granulePos, int preRoll, GetPacketGranuleCount getPacketGranuleCount) => throw new NotSupportedException();
+        void Contracts.IPacketProvider.SeekTo(int pageIndex, int packetIndex) => throw new NotSupportedException();
+        long Contracts.IPacketProvider.PeekTo(int pageIndex, int packetIndex, GetPacketGranuleCount getPacketGranuleCount) => throw new NotSupportedException();
+        void Contracts.IPacketProvider.SetContentStart(int pageIndex, int packetIndex) => throw new NotSupportedException();
     }
 }

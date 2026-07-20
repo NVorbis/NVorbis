@@ -81,11 +81,19 @@ namespace NVorbis.Tests
 
             public bool CanSeek => false;
             public int StreamSerial => 0;
+            public int CurrentPage => throw new NotSupportedException();
+            public int CurrentPacket => throw new NotSupportedException();
             public IPacket PeekNextPacket() => _index < _packets.Count ? _packets[_index] : null;
             public IPacket GetNextPacket() => _index < _packets.Count ? _packets[_index++] : null;
             public long SeekTo(long granulePos, int preRoll, GetPacketGranuleCount getPacketGranuleCount) =>
                 throw new NotSupportedException();
             public long PeekTo(long granulePos, int preRoll, GetPacketGranuleCount getPacketGranuleCount) =>
+                throw new NotSupportedException();
+            public void SeekTo(int pageIndex, int packetIndex) =>
+                throw new NotSupportedException();
+            public long PeekTo(int pageIndex, int packetIndex, GetPacketGranuleCount getPacketGranuleCount) =>
+                throw new NotSupportedException();
+            public void SetContentStart(int pageIndex, int packetIndex) =>
                 throw new NotSupportedException();
             public long GetGranuleCount() => throw new NotSupportedException();
             public Func<GranuleDiscrepancy, GranuleDiscrepancyResolution?> GranuleDiscrepancyHandler { get; set; }

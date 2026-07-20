@@ -70,6 +70,23 @@ namespace NVorbis.Contracts
         int StreamSerial { get; }
 
         /// <summary>
+        /// Gets the page index at the provider's current read position.
+        /// </summary>
+        /// <remarks>
+        /// Together with <see cref="CurrentPacket"/> this locates the provider's cursor.  A codec can capture
+        /// it -- e.g. right after consuming its header packets, where the cursor sits on the first audio
+        /// packet -- declare it as the content start via <see cref="SetContentStart(int, int)"/>, and later
+        /// seek back to it with <see cref="SeekTo(int, int)"/>, rather than have the container infer where
+        /// audio begins.
+        /// </remarks>
+        int CurrentPage { get; }
+
+        /// <summary>
+        /// Gets the packet index (within <see cref="CurrentPage"/>) at the provider's current read position.
+        /// </summary>
+        int CurrentPacket { get; }
+
+        /// <summary>
         /// Gets the next packet in the stream and advances to the next packet position.
         /// </summary>
         /// <returns>The <see cref="IPacket"/> instance for the next packet if available, otherwise <see langword="null"/>.</returns>
@@ -91,8 +108,8 @@ namespace NVorbis.Contracts
         long SeekTo(long granulePos, int preRoll, GetPacketGranuleCount getPacketGranuleCount);
 
         /// <summary>
-        /// Determines the granule position that <see cref="SeekTo"/> would resolve for the requested position,
-        /// without changing the provider's current read position.
+        /// Determines the granule position that <see cref="SeekTo(long, int, GetPacketGranuleCount)"/> would
+        /// resolve for the requested position, without changing the provider's current read position.
         /// </summary>
         /// <remarks>
         /// Lets a caller learn a seek target's start granule -- e.g. resolving the stream's begin-of-stream
@@ -103,6 +120,39 @@ namespace NVorbis.Contracts
         /// <param name="getPacketGranuleCount">A <see cref="GetPacketGranuleCount"/> delegate that returns the number of granules in the specified packet.</param>
         /// <returns>The granule position at the start of the packet containing the requested position.</returns>
         long PeekTo(long granulePos, int preRoll, GetPacketGranuleCount getPacketGranuleCount);
+
+        /// <summary>
+        /// Positions the read cursor directly at the specified page and packet.  The caller supplies an exact
+        /// packet it already knows is valid -- e.g. a position captured from <see cref="CurrentPage"/>/
+        /// <see cref="CurrentPacket"/> -- so the provider does not validate it or compute its granule.  This is
+        /// a pure reposition, cheap enough to repeat (e.g. a gapless loop seeking to the stream start).
+        /// </summary>
+        /// <param name="pageIndex">The page index to position at.</param>
+        /// <param name="packetIndex">The packet index within that page to position at.</param>
+        void SeekTo(int pageIndex, int packetIndex);
+
+        /// <summary>
+        /// Declares where the stream's decodable content begins, as the page/packet the codec identifies --
+        /// e.g. the cursor left on the first audio packet once its header packets are consumed.  The container
+        /// never infers this: how many non-content packets precede the content is codec knowledge.
+        /// </summary>
+        /// <remarks>
+        /// A granule-based <see cref="SeekTo(long, int, GetPacketGranuleCount)"/> whose resolution reaches the
+        /// first data page anchors here; it throws if the content start was never set, rather than guess.
+        /// </remarks>
+        /// <param name="pageIndex">The page index at which content begins.</param>
+        /// <param name="packetIndex">The packet index within that page at which content begins.</param>
+        void SetContentStart(int pageIndex, int packetIndex);
+
+        /// <summary>
+        /// Determines the start granule of the specified page and packet without changing the provider's
+        /// current read position.  The page/packet analogue of <see cref="PeekTo(long, int, GetPacketGranuleCount)"/>.
+        /// </summary>
+        /// <param name="pageIndex">The page index to evaluate.</param>
+        /// <param name="packetIndex">The packet index within that page to evaluate.</param>
+        /// <param name="getPacketGranuleCount">A <see cref="GetPacketGranuleCount"/> delegate that returns the number of granules in the specified packet.</param>
+        /// <returns>The granule position at the start of the specified packet.</returns>
+        long PeekTo(int pageIndex, int packetIndex, GetPacketGranuleCount getPacketGranuleCount);
 
         /// <summary>
         /// Gets the total number of granule available in the stream.

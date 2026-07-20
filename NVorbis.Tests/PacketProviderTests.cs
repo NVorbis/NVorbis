@@ -174,15 +174,17 @@ namespace NVorbis.Tests
         }
 
         [Fact]
-        public void SeekTo_SnapOnContinuationFirstDataPage_SelectsFirstAudioPacketNotHeaderTail()
+        public void SeekTo_SnapOnContinuationFirstDataPage_UsesDeclaredContentStart()
         {
             var reader = new ContinuationFirstDataPageReader();
             var provider = new PacketProvider(reader, 0);
 
-            // Pure interior seek (no first-page shortcut runs), so _firstAudioPacketIndex is never populated
-            // by the shortcut -- exactly the decode-then-seek state.  The pre-roll walk-back reaches the
-            // first data page and snaps.  Because that page is a continuation, the first fresh audio packet
-            // is index 1; the snap must resolve it from the page, not fall back to a stale 0 (#6).
+            // The codec declares the begin-of-stream anchor (as the decoder does post-headers): the first
+            // data page is a continuation, so its first fresh audio packet is index 1.
+            provider.SetContentStart(0, 1);
+
+            // An interior seek whose pre-roll walk-back reaches the first data page must snap to that anchor --
+            // packet 1, the audio -- not the header-tail packet 0 (#6).
             provider.SeekTo(100L, 1, _ => 50);
 
             var pageIndex = (int)typeof(PacketProvider)
@@ -192,8 +194,34 @@ namespace NVorbis.Tests
                 .GetField("_packetIndex", BindingFlags.NonPublic | BindingFlags.Instance)!
                 .GetValue(provider)!;
 
-            Assert.Equal(0, pageIndex);   // snapped to the first data page
-            Assert.Equal(1, packetIndex); // first fresh audio packet, not the header-tail packet 0
+            Assert.Equal(0, pageIndex);
+            Assert.Equal(1, packetIndex);
+        }
+
+        [Fact]
+        public void SeekTo_FirstPageWithoutEstablishedAnchor_Throws()
+        {
+            var reader = new ContinuationFirstDataPageReader();
+            var provider = new PacketProvider(reader, 0);
+
+            // No codec anchor established: the container must not guess where audio begins -- it requires the
+            // codec to declare the content start first.
+            Assert.Throws<InvalidOperationException>(() => provider.SeekTo(100L, 1, _ => 50));
+        }
+
+        [Fact]
+        public void PagePacketPeekAndSeek_DoNotEstablishContentStart()
+        {
+            var reader = new ContinuationFirstDataPageReader();
+            var provider = new PacketProvider(reader, 0);
+
+            // Reading a packet's start granule (PeekTo) and repositioning (SeekTo) by exact page/packet are
+            // NOT anchor declarations -- only SetContentStart is.  Exercising both must leave the content
+            // start unset, so a granule seek that reaches the first data page still throws (the codec forgot).
+            provider.PeekTo(0, 1, _ => 50);
+            provider.SeekTo(0, 1);
+
+            Assert.Throws<InvalidOperationException>(() => provider.SeekTo(100L, 1, _ => 50));
         }
 
         [Fact]
@@ -202,35 +230,15 @@ namespace NVorbis.Tests
             var reader = new NegativeStartGranuleReader();
             var provider = new PacketProvider(reader, 0);
 
-            // The container is codec-agnostic: it returns the RAW back-calculated start granule (-50) and
-            // leaves the "Vorbis begins at 0" clamp to the decoder (StreamDecoder clamps this value at every
-            // point it consumes it -- EnsureGranuleOffset and SeekTo -- so a seek to BOS lands at 0, issue
-            // #35).  If this ever clamps here, the begin-of-stream normalization has leaked into the Ogg layer.
-            Assert.Equal(-50L, provider.SeekTo(0L, 0, _ => 150));
+            // Declare the begin-of-stream anchor (first audio packet is index 0 on this stream's first data page).
+            provider.SetContentStart(1, 0);
 
-            // PeekTo goes through the same first-page shortcut, so it must return the same raw value.
+            // The container is codec-agnostic: a first-page seek returns the RAW back-calculated start granule
+            // (-50) and leaves the "Vorbis begins at 0" clamp to the decoder (issue #35).  If this ever clamps
+            // here, begin-of-stream normalization has leaked into the Ogg layer.
+            Assert.Equal(-50L, provider.SeekTo(0L, 0, _ => 150));
             Assert.Equal(-50L, provider.PeekTo(0L, 0, _ => 150));
         }
 
-        [Fact]
-        public void SeekTo_FirstPageStartGranule_IsMemoizedAcrossRepeatedSeeks()
-        {
-            // #8: the first-page start granule is a stream constant.  Computing it walks the first data page
-            // and decodes each packet's block-size header via the delegate; a gapless loop that re-seeks to
-            // the start each iteration must reuse the cached result, not re-walk the page every time.
-            var reader = new NegativeStartGranuleReader();
-            var provider = new PacketProvider(reader, 0);
-
-            var calls = 0;
-            GetPacketGranuleCount counting = _ => { calls++; return 150; };
-
-            provider.SeekTo(0L, 0, counting);
-            var afterFirst = calls;
-            Assert.True(afterFirst > 0, "the first first-page seek must walk the page");
-
-            provider.SeekTo(0L, 0, counting);
-            provider.PeekTo(0L, 0, counting);
-            Assert.Equal(afterFirst, calls); // subsequent first-page seeks reuse the cached start granule
-        }
     }
 }
