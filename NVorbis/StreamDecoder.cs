@@ -451,6 +451,14 @@ namespace NVorbis
                         // TotalFrames -- cheap here: at genuine EOS GetNextPacket() returned null so
                         // HasAllPages is already true, no extra I/O).  Forward-only streams can't query that
                         // at all, so they stop at the last page granule seen while decoding.
+                        //
+                        // Note _eosFound is also set when GetNextPacket() simply runs dry (a *truncated*
+                        // stream with no EOS page -- see ReadNextPacket), so the clamp fires there too.  On a
+                        // truncated stream the true end is undefined: the seekable path clamps to the
+                        // container's last complete page, the forward-only path to the last granule it
+                        // decoded, and those can differ by up to one block (forward-only keeps the extra
+                        // already-decoded block).  That divergence is bounded and harmless on damaged input;
+                        // on a clean-EOS stream the two agree exactly.
                         long drainSpan = _prevPacketStop - _prevPacketStart;
                         if (_eosFound)
                         {
@@ -778,8 +786,12 @@ namespace NVorbis
                 //     with only a short fade-in transient (see preRolled/emitFirstPacket below), so we keep
                 //     the target's audio and land on the requested frame -- not skip a block.
                 // Only if that retry also fails do we treat the seek as reaching the end.
+                // GetGranuleCount() forces a one-time full page scan when the stream length isn't known
+                // yet, then caches it (HasAllPages).  Resolve it once for both the recovery guard and the
+                // past-end fallback below rather than querying twice on this cold error path.
+                var granuleCount = _packetProvider.GetGranuleCount();
                 var recovered = false;
-                if (target < _packetProvider.GetGranuleCount())
+                if (target < granuleCount)
                 {
                     try
                     {
@@ -797,7 +809,7 @@ namespace NVorbis
                 if (!recovered)
                 {
                     // the requested position is past the end of the stream (or unrecoverable)
-                    _currentPosition = _packetProvider.GetGranuleCount() - granuleOffset;
+                    _currentPosition = granuleCount - granuleOffset;
                     _prevPacketStart = _prevPacketEnd = 0;
                     _eosFound = true;
                     return;

@@ -57,6 +57,12 @@ namespace NVorbis.Contracts
     /// <summary>
     /// Describes an interface for a packet stream reader.
     /// </summary>
+    /// <remarks>
+    /// Thread safety: a single <see cref="IPacketProvider"/> instance is NOT safe for concurrent use --
+    /// the caller must serialize all access to it (reading packets, querying length/position, and seeking).
+    /// Distinct providers obtained from the same container (one per logical stream) may be driven
+    /// concurrently on separate threads.
+    /// </remarks>
     public interface IPacketProvider
     {
         /// <summary>

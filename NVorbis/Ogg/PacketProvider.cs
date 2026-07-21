@@ -141,12 +141,12 @@ namespace NVorbis.Ogg
 
         // Resolves the target page/packet and its start granule without mutating the read cursor.
         //
-        // Deliberately takes no walk-spanning lock: the underlying page reads (_reader.GetPage /
-        // GetPagePackets) are each individually locked, so a PeekTo running alongside a realtime decode on
-        // another thread contends only per page and never blocks that decode for the whole walk while it
-        // waits for its next page.  A coarse lock here would risk an audio underrun.  Interleaving is safe
-        // because PeekTo leaves the cursor fields alone and every page read re-establishes the reader's
-        // position under its own lock.
+        // Leaving the cursor untouched is a SAME-THREAD concern, not a cross-thread one: a PeekTo issued to
+        // resolve a length/offset in the middle of a sequential decode must not move the decode cursor out
+        // from under the in-progress read.  A single provider is not safe for concurrent use (see the
+        // IPacketProvider thread-safety remarks) -- this walk touches shared page-reader state (the
+        // page-offset list, the last-page cache) without a walk-spanning lock, so the caller must serialize
+        // it against any other use of the same provider.
         private (long granulePos, int pageIndex, int packetIndex) ResolveSeek(long granulePos, int preRoll, GetPacketGranuleCount getPacketGranuleCount)
         {
             if (_reader == null) throw new ObjectDisposedException(nameof(PacketProvider));

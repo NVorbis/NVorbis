@@ -97,6 +97,32 @@ namespace NVorbis.Tests
         }
 
         [Fact]
+        public void ReadSamples_NonSeekable_CleanEos_DrainsToDeclaredTotalFrames()
+        {
+            // #7: a forward-only stream can't query the container for its length, so it clamps the final
+            // drain to the last page granule it tracked while decoding.  On a clean-EOS stream that must
+            // land exactly on the seekable reader's declared TotalFrames -- the forward-only tail stops at
+            // the stated end, not one window block past it (which is what an un-clamped drain emitted).
+            // This pins the absolute end, catching a regression where forward AND seekable drift together.
+            const string file = "issue6test.ogg";
+
+            long declaredFrames;
+            using (var reader = new VorbisReader(File.OpenRead(TestFile(file)), closeOnDispose: true))
+                declaredFrames = reader.TotalFrames;
+
+            long forwardFrames = 0;
+            using (var reader = OpenNonSeekable(file))
+            {
+                var buf = new float[4096];
+                int n;
+                while ((n = reader.ReadSamples(buf, 0, buf.Length)) > 0)
+                    forwardFrames += n / reader.Channels;
+            }
+
+            Assert.Equal(declaredFrames, forwardFrames);
+        }
+
+        [Fact]
         public void SeekTo_NonSeekableStream_ThrowsInvalidOperationException()
         {
             using var reader = OpenNonSeekable("3test.ogg");

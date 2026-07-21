@@ -224,9 +224,9 @@ namespace NVorbis
             Span<byte> buffer = stackalloc byte[8];
             while (_bitCount < count)
             {
+                // _bitCount < count <= 64 here, so _bitCount is in [0,63] and want = (71-_bitCount)/8
+                // always lands in [1,8] -- no clamp needed.
                 int want = (71 - _bitCount) / 8;
-                if (want > 8) want = 8;
-                if (want < 1) want = 1;
 
                 int got = FetchBytes(buffer.Slice(0, want));
                 if (got == 0)

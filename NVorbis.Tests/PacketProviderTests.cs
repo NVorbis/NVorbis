@@ -243,5 +243,32 @@ namespace NVorbis.Tests
             Assert.Equal(-50L, provider.PeekTo(0L, 0, _ => 150));
         }
 
+        [Fact]
+        public void PeekTo_GranuleOverload_ResolvesSameGranuleAsSeekTo_ButLeavesCursorUnmoved()
+        {
+            var reader = new ContinuationFirstDataPageReader();
+            var provider = new PacketProvider(reader, 0);
+            provider.SetContentStart(0, 1);
+
+            // Park the read cursor at a known packet.
+            provider.SeekTo(1, 0);
+            Assert.Equal(1, provider.CurrentPage);
+            Assert.Equal(0, provider.CurrentPacket);
+
+            // PeekTo(long, ...) is the preview twin of the granule SeekTo(long, ...) overload: it resolves the
+            // target's start granule identically but must NOT move the read cursor.  That non-committing
+            // contract is what lets the decoder resolve a target (e.g. a TotalFrames/length query) mid-decode
+            // without corrupting the next Read.
+            var peeked = provider.PeekTo(100L, 1, _ => 50);
+            Assert.Equal(1, provider.CurrentPage);
+            Assert.Equal(0, provider.CurrentPacket);
+
+            // The committing overload lands on the same resolved granule -- and moves the cursor to the anchor.
+            var sought = provider.SeekTo(100L, 1, _ => 50);
+            Assert.Equal(peeked, sought);
+            Assert.Equal(0, provider.CurrentPage);
+            Assert.Equal(1, provider.CurrentPacket);
+        }
+
     }
 }
