@@ -26,11 +26,23 @@ namespace NVorbis
         ICodebook[][] _subclassBooks;
         int[][] _subclassBookIndex;
 
+        // One reusable Data per channel. Decode is single-threaded per decoder and Unpack is called at most
+        // once per channel per packet (channel index is unique within a packet), so a channel-indexed pool
+        // avoids the per-packet Data + int[64] Posts allocation. Reset on reuse (see Unpack).
+        Data[] _dataPool;
+
+        // Reused UnwrapPosts scratch (fixed 64-entry spec cap). Apply runs one channel at a time on a single
+        // decode thread, so a shared instance buffer replaces the per-packet-per-channel bool[64]/int[64].
+        readonly bool[] _stepFlags = new bool[64];
+        readonly int[] _finalY = new int[64];
+
         static readonly int[] _rangeLookup = { 256, 128, 86, 64 };
         static readonly int[] _yBitsLookup = { 8, 7, 7, 6 };
 
         public void Init(IPacket packet, int channels, int block0Size, int block1Size, ICodebook[] codebooks)
         {
+            _dataPool = new Data[channels];
+
             var maximum_class = -1;
             _partitionClass = new int[(int)packet.ReadBits(5)];
             for (int i = 0; i < _partitionClass.Length; i++)
@@ -136,7 +148,22 @@ namespace NVorbis
 
         public IFloorData Unpack(IPacket packet, int blockSize, int channel)
         {
-            var data = new Data();
+            // Reuse this channel's pooled Data. Reset the fields Mapping mutates during a packet
+            // (PostCount, ForceEnergy, ForceNoEnergy); Posts is overwritten by index up to PostCount.
+            var data = _dataPool[channel];
+            if (data == null)
+            {
+                data = _dataPool[channel] = new Data();
+            }
+            else
+            {
+                data.PostCount = 0;
+                data.ForceEnergy = false;
+                data.ForceNoEnergy = false;
+                // A null subclass book leaves its post slot unwritten below; a fresh Data zeroed it, so a
+                // reused one must too or the stale post from the previous packet leaks into the floor curve.
+                Array.Clear(data.Posts, 0, data.Posts.Length);
+            }
 
             // hoist ReadPosts to here since that's all we're doing...
             if (packet.ReadBit())
@@ -223,14 +250,16 @@ namespace NVorbis
             }
         }
 
+        // Returns the reused _stepFlags buffer (valid until the next call). Cleared up front so entries
+        // beyond PostCount stay false, matching the old fresh-bool[64] semantics.
         bool[] UnwrapPosts(Data data)
         {
-            // Fixed 64 again: same spec-derived partition-point cap as Data.Posts.
-            var stepFlags = new bool[64];
+            var stepFlags = _stepFlags;
+            Array.Clear(stepFlags, 0, stepFlags.Length);
             stepFlags[0] = true;
             stepFlags[1] = true;
 
-            var finalY = new int[64];
+            var finalY = _finalY;
             finalY[0] = data.Posts[0];
             finalY[1] = data.Posts[1];
 

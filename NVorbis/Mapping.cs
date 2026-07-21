@@ -1,5 +1,6 @@
 ﻿using NVorbis.Contracts;
 using System;
+using System.Numerics;
 
 namespace NVorbis
 {
@@ -12,6 +13,11 @@ namespace NVorbis
         IResidue[] _submapResidue;
         IFloor[] _channelFloor;
         IResidue[] _channelResidue;
+
+        // Per-packet scratch reused across packets (single-threaded decode). Both are fully overwritten
+        // each DecodePacket before being read, so no reset needed.
+        IFloorData[] _floorData;
+        bool[] _noExecuteChannel;
 
         public void Init(IPacket packet, int channels, IFloor[] floors, IResidue[] residues, IMdct mdct)
         {
@@ -96,9 +102,14 @@ namespace NVorbis
         {
             var halfBlockSize = blockSize >> 1;
 
-            // read the noise floor data
-            var floorData = new IFloorData[_channelFloor.Length];
-            var noExecuteChannel = new bool[_channelFloor.Length];
+            // read the noise floor data. Scratch is allocated once and reused across packets.
+            if (_floorData == null)
+            {
+                _floorData = new IFloorData[_channelFloor.Length];
+                _noExecuteChannel = new bool[_channelFloor.Length];
+            }
+            var floorData = _floorData;
+            var noExecuteChannel = _noExecuteChannel;
             for (var i = 0; i < _channelFloor.Length; i++)
             {
                 floorData[i] = _channelFloor[i].Unpack(packet, blockSize, i);
@@ -145,8 +156,33 @@ namespace NVorbis
                     var magnitude = buffer[_couplingMagnitude[i]];
                     var angle = buffer[_couplingAngle[i]];
 
-                    // we only have to do the first half; MDCT ignores the last half
-                    for (var j = 0; j < halfBlockSize; j++)
+                    // we only have to do the first half; MDCT ignores the last half.
+                    //
+                    // Branchless form of the four-quadrant inverse coupling: with s = (oldM > 0 ? 1 : -1),
+                    //   newM = oldM + s * min(oldA, 0)
+                    //   newA = oldM - s * max(oldA, 0)
+                    // reproduces every quadrant of the original if/else exactly (the min/0 and max/0 splits
+                    // mirror the oldA > 0 vs <= 0 test). This makes the loop data-parallel for SIMD.
+                    var j = 0;
+                    var width = Vector<float>.Count;
+                    if (Vector.IsHardwareAccelerated && halfBlockSize >= width)
+                    {
+                        var zero = Vector<float>.Zero;
+                        var one = new Vector<float>(1f);
+                        var negOne = new Vector<float>(-1f);
+                        var vecLimit = halfBlockSize - halfBlockSize % width;
+                        for (; j < vecLimit; j += width)
+                        {
+                            var oldM = new Vector<float>(magnitude, j);
+                            var oldA = new Vector<float>(angle, j);
+                            var s = Vector.ConditionalSelect(Vector.GreaterThan(oldM, zero), one, negOne);
+                            var newM = oldM + s * Vector.Min(oldA, zero);
+                            var newA = oldM - s * Vector.Max(oldA, zero);
+                            newM.CopyTo(magnitude, j);
+                            newA.CopyTo(angle, j);
+                        }
+                    }
+                    for (; j < halfBlockSize; j++)
                     {
                         float newM, newA;
 
