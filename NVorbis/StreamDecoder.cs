@@ -843,6 +843,13 @@ namespace NVorbis
             // read the actual (target) packet.  When there was no pre-roll, this is the first packet, so
             // emit its samples (with the fade-in transient) rather than treating it as pure priming; the
             // rollForward math below then lands us on the requested frame within it.
+            //
+            // Position the cursor at the frame the target packet's samples start at BEFORE reading it:
+            // ReadNextPacket's end-of-stream trim compares the last page granule against
+            // _currentPosition + validLen - startIndex, and with _currentPosition still zeroed by
+            // ResetDecoder() that measure starts at the stream's begin, the over-run never shows up, and a
+            // seek into the last packet returns up to a whole block of samples past TotalFrames (issue #84).
+            _currentPosition = framePosition - rollForward;
             if (!ReadNextPacket(0, out _, emitFirstPacket: !preRolled))
             {
                 ResetDecoder();
@@ -856,6 +863,14 @@ namespace NVorbis
             {
                 var size = _prevPacketEnd - _prevPacketStart;
                 rollForward -= size;
+                _currentPosition += size;
+                // Consume the packet we just stepped over before reading the next one.  ReadNextPacket's
+                // overlap-add folds prev[_prevPacketStart .. _prevPacketStop) into the new packet, and on the
+                // Read() path _prevPacketStart has already been walked up to _prevPacketEnd by CopyBuffer, so
+                // that range is exactly the packet's not-yet-emitted tail.  Left at the packet's startIndex
+                // here, the already-emitted region is overlap-added a second time and every sample after the
+                // roll-forward is corrupted while the reported position stays correct.
+                _prevPacketStart = _prevPacketEnd;
                 if (!ReadNextPacket(0, out _))
                 {
                     _prevPacketStart = _prevPacketEnd;

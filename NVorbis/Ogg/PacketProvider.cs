@@ -164,6 +164,13 @@ namespace NVorbis.Ogg
                 // granule is returned as-is -- it can be slightly negative from block-size accounting -- and
                 // the codec decides whether that means "begins at 0" (Vorbis has no begin-trim) or a real
                 // pre-skip (issue #35).
+                //
+                // The first audio page may hold MANY packets (ffmpeg's muxer fills a page by DURATION, so it
+                // can carry ~1 s of audio), and a target anywhere in it is answered the same way: anchor on
+                // the content start and let the caller roll forward through the packets in between. Walking
+                // the page's per-packet end-granules to pick the target's packet here would skip that decode
+                // work; anchoring is exact as long as the caller's roll-forward keeps its decode state in
+                // step (see StreamDecoder.SeekTo), which is what makes a mid-first-page seek sample-exact.
                 RequireContentStart();
                 granulePos = ResolvePacketStartGranule(_contentStartPage.Value, _contentStartPacket.Value, getPacketGranuleCount);
                 pageIndex = _contentStartPage.Value;
@@ -289,11 +296,15 @@ namespace NVorbis.Ogg
                 else
                 {
                     // backward calculation over-counted samples (e.g., EOS-clipped last page);
-                    // shift gps up to align with the known previous-page boundary
+                    // shift gps up to align with the known previous-page boundary.  endGP is the start
+                    // granule of the page's first packet -- the value returned when the target lands on that
+                    // packet -- so it must take the same shift, or that one seek rolls forward by the
+                    // over-count and plays audio from that far into the stream.
                     for (var i = 0; i < gps.Length; i++)
                     {
                         gps[i] -= diff;
                     }
+                    endGP = lastPageGranulePos;
                 }
             }
 
