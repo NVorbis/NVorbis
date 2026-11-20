@@ -127,136 +127,145 @@ namespace NVorbis.Ogg
             return null;
         }
 
+        // Loops, it does not recurse: a page that holds only the tail of the packet being skipped (the
+        // "skip the partial, page is exhausted, try the next page" path below) used to be `return GetPacket()`,
+        // one stack frame per such page. A stream of ~10k of them overflowed the stack, which kills the process
+        // and cannot be caught (AUDIT finding 9). The sibling continuation walk further down was always
+        // iterative; the tail-call that would have made the recursion free is a JIT optimization, not a
+        // guarantee, and the netstandard2.0 build runs on Framework / Mono / Unity where nothing tests it.
         private bool GetPacket()
         {
-            // if we don't already have a page, grab it
-            byte[] pageBuf;
-            bool isResync;
-            int dataStart;
-            int packetIndex;
-            bool isCont, isCntd;
-            if (_pageBuf != null && _packetIndex < 27 + _pageBuf[26])
+            while (true)
             {
-                pageBuf = _pageBuf;
-                isResync = false;
-                dataStart = _dataStart;
-                packetIndex = _packetIndex;
-                isCont = false;
-                isCntd = pageBuf[26 + pageBuf[26]] == 255;
-            }
-            else
-            {
-                if (!ReadNextPage(out pageBuf, out isResync, out dataStart, out packetIndex, out isCont, out isCntd))
+                // if we don't already have a page, grab it
+                byte[] pageBuf;
+                bool isResync;
+                int dataStart;
+                int packetIndex;
+                bool isCont, isCntd;
+                if (_pageBuf != null && _packetIndex < 27 + _pageBuf[26])
                 {
-                    // couldn't read the next page...
-                    return false;
-                }
-            }
-
-            // first, set flags from the start page
-            var contOverhead = dataStart;
-            var isFirst = packetIndex == 27;
-            if (isCont && isFirst)
-            {
-                // if it's a continuation, we just read it for a new packet and there's a continuity problem
-                isResync = true;
-
-                // skip the first packet; it's a partial
-                contOverhead += GetPacketLength(pageBuf, ref packetIndex);
-
-                // if we moved to the end of the page, we can't satisfy the request from here...
-                if (packetIndex == 27 + pageBuf[26])
-                {
-                    // ... so we'll just recurse and try again
-                    return GetPacket();
-                }
-            }
-            if (!isFirst)
-            {
-                contOverhead = 0;
-            }
-
-            // second, determine how long the packet is
-            var dataLen = GetPacketLength(pageBuf, ref packetIndex);
-            var packetBuf = new Memory<byte>(pageBuf, dataStart, dataLen);
-            dataStart += dataLen;
-
-            // third, determine if the packet is the last one in the page
-            var isLast = packetIndex == 27 + pageBuf[26];
-            if (isCntd)
-            {
-                if (isLast)
-                {
-                    // we're on the continued packet, so it really counts with the next page
-                    isLast = false;
+                    pageBuf = _pageBuf;
+                    isResync = false;
+                    dataStart = _dataStart;
+                    packetIndex = _packetIndex;
+                    isCont = false;
+                    isCntd = pageBuf[26 + pageBuf[26]] == 255;
                 }
                 else
                 {
-                    // whelp, not quite...  gotta account for the continued packet
-                    var pi = packetIndex;
-                    GetPacketLength(pageBuf, ref pi);
-                    isLast = pi == 27 + pageBuf[26];
-                }
-            }
-
-            // forth, if it is the last one, process continuations or flags & granulePos
-            var isEos = false;
-            long? granulePos = null;
-            if (isLast)
-            {
-                granulePos = BitConverter.ToInt64(pageBuf, 6);
-
-                // fifth, set flags from the end page
-                if (((PageFlags)pageBuf[5] & PageFlags.EndOfStream) != 0 || (_isEndOfStream && _pageQueue.Count == 0))
-                {
-                    isEos = true;
-                }
-            }
-            else
-            {
-                while (isCntd && packetIndex == 27 + pageBuf[26])
-                {
-                    if (ReadNextPage(out pageBuf, out isResync, out dataStart, out packetIndex, out isCont, out isCntd) && !isResync && isCont)
+                    if (!ReadNextPage(out pageBuf, out isResync, out dataStart, out packetIndex, out isCont, out isCntd))
                     {
-                        // we're in the right spot!
+                        // couldn't read the next page...
+                        return false;
+                    }
+                }
 
-                        // update the overhead count
-                        contOverhead += 27 + pageBuf[26];
+                // first, set flags from the start page
+                var contOverhead = dataStart;
+                var isFirst = packetIndex == 27;
+                if (isCont && isFirst)
+                {
+                    // if it's a continuation, we just read it for a new packet and there's a continuity problem
+                    isResync = true;
 
-                        // save off the previous buffer data
-                        var prevBuf = packetBuf;
+                    // skip the first packet; it's a partial
+                    contOverhead += GetPacketLength(pageBuf, ref packetIndex);
 
-                        // get the size of this page's portion
-                        var contSz = GetPacketLength(pageBuf, ref packetIndex);
+                    // if we moved to the end of the page, we can't satisfy the request from here...
+                    if (packetIndex == 27 + pageBuf[26])
+                    {
+                        // ... so we'll just try the next page
+                        continue;
+                    }
+                }
+                if (!isFirst)
+                {
+                    contOverhead = 0;
+                }
 
-                        // set up the new buffer and fill it
-                        packetBuf = new Memory<byte>(new byte[prevBuf.Length + contSz]);
-                        prevBuf.CopyTo(packetBuf);
-                        (new Memory<byte>(pageBuf, dataStart, contSz)).CopyTo(packetBuf.Slice(prevBuf.Length));
+                // second, determine how long the packet is
+                var dataLen = GetPacketLength(pageBuf, ref packetIndex);
+                var packetBuf = new Memory<byte>(pageBuf, dataStart, dataLen);
+                dataStart += dataLen;
 
-                        // now that we've read, update our start position
-                        dataStart += contSz;
+                // third, determine if the packet is the last one in the page
+                var isLast = packetIndex == 27 + pageBuf[26];
+                if (isCntd)
+                {
+                    if (isLast)
+                    {
+                        // we're on the continued packet, so it really counts with the next page
+                        isLast = false;
                     }
                     else
                     {
-                        // just use what data we can...
-                        break;
+                        // whelp, not quite...  gotta account for the continued packet
+                        var pi = packetIndex;
+                        GetPacketLength(pageBuf, ref pi);
+                        isLast = pi == 27 + pageBuf[26];
                     }
                 }
-            }
 
-            // last, save off our state and return true
-            IsResync = isResync;
-            GranulePosition = granulePos;
-            IsEndOfStream = isEos;
-            ContainerOverheadBits = contOverhead * 8;
-            _pageBuf = pageBuf;
-            _dataStart = dataStart;
-            _packetIndex = packetIndex;
-            _packetBuf = packetBuf;
-            _isEndOfStream |= isEos;
-            Reset();
-            return true;
+                // forth, if it is the last one, process continuations or flags & granulePos
+                var isEos = false;
+                long? granulePos = null;
+                if (isLast)
+                {
+                    granulePos = BitConverter.ToInt64(pageBuf, 6);
+
+                    // fifth, set flags from the end page
+                    if (((PageFlags)pageBuf[5] & PageFlags.EndOfStream) != 0 || (_isEndOfStream && _pageQueue.Count == 0))
+                    {
+                        isEos = true;
+                    }
+                }
+                else
+                {
+                    while (isCntd && packetIndex == 27 + pageBuf[26])
+                    {
+                        if (ReadNextPage(out pageBuf, out isResync, out dataStart, out packetIndex, out isCont, out isCntd) && !isResync && isCont)
+                        {
+                            // we're in the right spot!
+
+                            // update the overhead count
+                            contOverhead += 27 + pageBuf[26];
+
+                            // save off the previous buffer data
+                            var prevBuf = packetBuf;
+
+                            // get the size of this page's portion
+                            var contSz = GetPacketLength(pageBuf, ref packetIndex);
+
+                            // set up the new buffer and fill it
+                            packetBuf = new Memory<byte>(new byte[prevBuf.Length + contSz]);
+                            prevBuf.CopyTo(packetBuf);
+                            (new Memory<byte>(pageBuf, dataStart, contSz)).CopyTo(packetBuf.Slice(prevBuf.Length));
+
+                            // now that we've read, update our start position
+                            dataStart += contSz;
+                        }
+                        else
+                        {
+                            // just use what data we can...
+                            break;
+                        }
+                    }
+                }
+
+                // last, save off our state and return true
+                IsResync = isResync;
+                GranulePosition = granulePos;
+                IsEndOfStream = isEos;
+                ContainerOverheadBits = contOverhead * 8;
+                _pageBuf = pageBuf;
+                _dataStart = dataStart;
+                _packetIndex = packetIndex;
+                _packetBuf = packetBuf;
+                _isEndOfStream |= isEos;
+                Reset();
+                return true;
+            }
         }
 
         private bool ReadNextPage(out byte[] pageBuf, out bool isResync, out int dataStart, out int packetIndex, out bool isContinuation, out bool isContinued)

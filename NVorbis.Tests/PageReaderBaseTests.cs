@@ -188,6 +188,47 @@ namespace NVorbis.Tests
             Assert.Equal(5 * 8, next.BitsRead + next.BitsRemaining);
         }
 
+        // AUDIT finding 9: ForwardOnlyPacketProvider.GetPacket() handled "this page carried only the partial
+        // tail of the packet I am skipping, so try the next page" with `return GetPacket()` -- one stack frame
+        // per such page. A stream built out of them overflowed the stack, which kills the process and cannot
+        // be caught. 100k pages is 10x the ~10k the finding quoted; the same shape reaches the provider's
+        // iterative continuation walk (the sibling loop that was always iterative) via a 255-length lacing
+        // value, and this shape reaches only the recursive one.
+        [Fact]
+        public void ForwardOnly_ManyPagesHoldingOnlyAPartialTail_DoNotOverflowTheStack()
+        {
+            const int PartialTailPages = 100_000;
+
+            var pages = new System.Collections.Generic.List<byte[]>
+            {
+                BuildOggPageWithLacing(0x2713, 0, -1L, isContinued: false, isBOS: true, new byte[] { 1 }, new byte[] { 0x01 }),
+            };
+            for (var i = 1; i <= PartialTailPages; i++)
+            {
+                // flagged "continues a packet", one segment: the partial tail of the packet started above, and
+                // nothing behind it on the page -- the exact shape that made GetPacket call itself
+                pages.Add(BuildOggPageWithLacing(0x2713, i, -1L, isContinued: true, isBOS: false, new byte[] { 1 }, new byte[] { 0 }));
+            }
+            pages.Add(BuildOggPageWithLacing(0x2713, PartialTailPages + 1, 1L, isContinued: false, isBOS: true,
+                new byte[] { 3 }, new byte[] { 7, 8, 9 }));
+
+            var ms = new MemoryStream();
+            foreach (var p in pages) ms.Write(p, 0, p.Length);
+            ms.Position = 0;
+            using var cr = new ContainerReader(new ForwardOnlyStream(ms), closeOnDispose: true);
+            Assert.True(cr.TryInit());
+            var provider = cr.GetStreams()[0];
+
+            var first = provider.GetNextPacket();
+            Assert.NotNull(first);
+            Assert.Equal(8, first.BitsRead + first.BitsRemaining);
+            first.Done();
+
+            var afterTheChain = provider.GetNextPacket();
+            Assert.NotNull(afterTheChain);
+            Assert.Equal(24, afterTheChain.BitsRead + afterTheChain.BitsRemaining);
+        }
+
         private sealed class ForwardOnlyStream : Stream
         {
             private readonly Stream _inner;
