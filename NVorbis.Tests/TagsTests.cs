@@ -147,8 +147,14 @@ namespace NVorbis.Tests
         [Fact]
         public void TagData_DuplicateKey_GetTagSingleConcatenate_JoinsWithNewline()
         {
+            // "\n", never Environment.NewLine: the same file bytes must produce the same string on Windows,
+            // Linux, Mono and Unity, and \n is what the reference tool vorbiscomment writes between values
+            // (AUDIT finding 19). Asserting the literal, not a computed newline, so the test fails on Windows
+            // if the code regresses to Environment.NewLine.
             var tags = new TagData("vendor", new[] { "GENRE=Rock", "GENRE=Jazz" });
-            Assert.Equal("Rock" + Environment.NewLine + "Jazz", tags.GetTagSingle("GENRE", concatenate: true));
+            var joined = tags.GetTagSingle("GENRE", concatenate: true);
+            Assert.Equal("Rock\nJazz", joined);
+            Assert.DoesNotContain("\r", joined);
         }
 
         [Fact]

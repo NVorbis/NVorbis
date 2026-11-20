@@ -54,7 +54,10 @@ namespace NVorbis
             {
                 if (concatenate)
                 {
-                    return string.Join(Environment.NewLine, values.ToArray());
+                    // "\n", not Environment.NewLine: identical file bytes must give identical text on every
+                    // platform (this string is stored, compared and hashed by callers), and \n is what the
+                    // reference tool (vorbiscomment) writes between values (AUDIT finding 19).
+                    return string.Join("\n", values.ToArray());
                 }
                 // Last wins for a repeated key. Vorbis allows repeats with no spec-defined precedence, so
                 // this is a deliberate interpretation choice (first-wins would be equally valid), not a bug.
