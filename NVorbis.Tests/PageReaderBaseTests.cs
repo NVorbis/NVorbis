@@ -90,5 +90,78 @@ namespace NVorbis.Tests
             // that some waste was recorded.
             Assert.True(cr.WasteBits > 0);
         }
+
+        // A page flagged "continued" starts with the tail of the packet that began on the previous page, and
+        // that tail can be EMPTY: a packet of exactly 255 * n bytes ends on the page boundary, so the lacing
+        // value that terminates it (0) is the first byte of the NEXT page's segment table. The lacing scan
+        // counted a packet only when the bytes it had accumulated were > 0, so that packet was invisible:
+        // the page reported one packet fewer than it held and every packet after it moved up a slot, which is
+        // how the linear decode lost 2,048 frames (46 ms) of audio on issue28test.ogg - that file has exactly
+        // two pages of this shape (AUDIT finding 21).
+        [Fact]
+        public void PacketEndingOnThePageBoundary_ZeroLengthContinuation_IsStillAPacket()
+        {
+            // page 0 (BOS): lacing [255, 255] -> one 510-byte packet, continued by the next page
+            // page 1 (continued): lacing [0, 5] -> the empty tail that ends it, then a 5-byte packet
+            var first = BuildOggPageWithLacing(0x2710, 0, -1L, isContinued: true, isBOS: true,
+                new byte[] { 255, 255 }, new byte[510]);
+            var second = BuildOggPageWithLacing(0x2710, 1, 1L, isContinued: true, isBOS: false,
+                new byte[] { 0, 5 }, new byte[] { 1, 2, 3, 4, 5 });
+
+            using var cr = OpenContainer(first, second);
+            Assert.True(cr.TryInit());
+            var provider = cr.GetStreams()[0];
+            var continued = provider.GetNextPacket();
+            Assert.NotNull(continued);
+            Assert.Equal(510 * 8, continued.BitsRead + continued.BitsRemaining);
+
+            var next = provider.GetNextPacket();
+            Assert.NotNull(next);
+            Assert.Equal(5 * 8, next.BitsRead + next.BitsRemaining);
+        }
+
+        // A page whose every segment is 255 is one continued packet with no terminator on it; the terminator
+        // lands on the following page. Two of those in a row is the same case with an empty page between, and
+        // it must not swallow the packet that starts after the terminator.
+        [Fact]
+        public void PacketEndingOnThePageBoundary_EmptyContinuationPage_IsHandled()
+        {
+            var first = BuildOggPageWithLacing(0x2711, 0, -1L, isContinued: true, isBOS: true,
+                new byte[] { 255 }, new byte[255]);
+            var middle = BuildOggPageWithLacing(0x2711, 1, 1L, isContinued: true, isBOS: false,
+                new byte[] { 255 }, new byte[255]);
+            var last = BuildOggPageWithLacing(0x2711, 2, 1L, isContinued: true, isBOS: false,
+                new byte[] { 0, 3 }, new byte[] { 7, 8, 9 });
+
+            using var cr = OpenContainer(first, middle, last);
+            Assert.True(cr.TryInit());
+            var provider = cr.GetStreams()[0];
+
+            var spread = provider.GetNextPacket();
+            Assert.NotNull(spread);
+            Assert.Equal(510 * 8, spread.BitsRead + spread.BitsRemaining);
+
+            var after = provider.GetNextPacket();
+            Assert.NotNull(after);
+            Assert.Equal(3 * 8, after.BitsRead + after.BitsRemaining);
+        }
+
+        // lacing values, not a single <= 255-byte payload: BuildOggPage above covers the one-packet case.
+        private static byte[] BuildOggPageWithLacing(int serial, int seqNo, long granule, bool isContinued,
+                                                     bool isBOS, byte[] lacing, byte[] payload)
+        {
+            var page = new byte[27 + lacing.Length + payload.Length];
+            page[0] = 0x4f; page[1] = 0x67; page[2] = 0x67; page[3] = 0x53; // "OggS"
+            page[4] = 0;                                                   // version
+            page[5] = (byte)((isBOS ? 0x02 : 0) | (isContinued ? 0x01 : 0)); // header type flags
+            Buffer.BlockCopy(BitConverter.GetBytes(granule), 0, page, 6, 8);
+            Buffer.BlockCopy(BitConverter.GetBytes(serial), 0, page, 14, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(seqNo), 0, page, 18, 4);
+            page[26] = (byte)lacing.Length;                                  // page_segments
+            Buffer.BlockCopy(lacing, 0, page, 27, lacing.Length);
+            Buffer.BlockCopy(payload, 0, page, 27 + lacing.Length, payload.Length);
+            Buffer.BlockCopy(BitConverter.GetBytes(ComputeOggCrc(page)), 0, page, 22, 4);
+            return page;
+        }
     }
 }

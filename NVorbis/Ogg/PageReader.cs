@@ -31,6 +31,7 @@ namespace NVorbis.Ogg
 
             var size = 0;
             var firstPktLen = -1;
+            var isContinuation = (pageBuf[5] & 1) != 0;
             for (int i = 0, idx = 27; i < segCnt; i++, idx++)
             {
                 var seg = pageBuf[idx];
@@ -38,7 +39,7 @@ namespace NVorbis.Ogg
                 dataLen += seg;
                 if (seg < 255)
                 {
-                    if (size > 0)
+                    if (size > 0 || (isContinuation && i == 0))
                     {
                         ++pktCnt;
                         if (firstPktLen < 0) firstPktLen = size;
@@ -66,7 +67,7 @@ namespace NVorbis.Ogg
             return (ushort)(PageOverhead + dataLen);
         }
 
-        private static Memory<byte>[] ReadPackets(int packetCount, Span<byte> segments, Memory<byte> dataBuffer)
+        private static Memory<byte>[] ReadPackets(int packetCount, Span<byte> segments, Memory<byte> dataBuffer, bool isContinuation)
         {
             var list = new Memory<byte>[packetCount];
             var listIdx = 0;
@@ -79,7 +80,7 @@ namespace NVorbis.Ogg
                 size += seg;
                 if (seg < 255)
                 {
-                    if (size > 0)
+                    if (size > 0 || (isContinuation && i == 0))
                     {
                         list[listIdx++] = dataBuffer.Slice(dataIdx, size);
                         dataIdx += size;
@@ -133,7 +134,7 @@ namespace NVorbis.Ogg
             // if the page doesn't have any packets, we can't use it
             if (PacketCount == 0) return false;
 
-            _packets = ReadPackets(PacketCount, new Span<byte>(pageBuf, 27, pageBuf[26]), new Memory<byte>(pageBuf, 27 + pageBuf[26], pageBuf.Length - 27 - pageBuf[26]));
+            _packets = ReadPackets(PacketCount, new Span<byte>(pageBuf, 27, pageBuf[26]), new Memory<byte>(pageBuf, 27 + pageBuf[26], pageBuf.Length - 27 - pageBuf[26]), (pageBuf[5] & 1) != 0);
 
             if (_streamReaders.TryGetValue(streamSerial, out var spr))
             {
@@ -230,7 +231,7 @@ namespace NVorbis.Ogg
                 var pageBuf = new byte[_pageSize];
                 SeekStream(PageOffset);
                 EnsureRead(pageBuf, 0, _pageSize);
-                _packets = ReadPackets(PacketCount, new Span<byte>(pageBuf, 27, pageBuf[26]), new Memory<byte>(pageBuf, 27 + pageBuf[26], pageBuf.Length - 27 - pageBuf[26]));
+                _packets = ReadPackets(PacketCount, new Span<byte>(pageBuf, 27, pageBuf[26]), new Memory<byte>(pageBuf, 27 + pageBuf[26], pageBuf.Length - 27 - pageBuf[26]), (pageBuf[5] & 1) != 0);
             }
 
             return _packets;

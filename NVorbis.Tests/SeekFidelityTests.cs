@@ -35,9 +35,6 @@ namespace NVorbis.Tests
         /// <summary>Fixtures with encoder-produced granule-position defects (metadata contradicts the packets' sample counts).</summary>
         private static readonly System.Collections.Generic.Dictionary<string, string> CorruptFixtures = new System.Collections.Generic.Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            // libVorbis I 20070622 mis-counts the granule across long->short block boundaries (issue #28); the linear
-            // decode drops a block at each mis-counted boundary while the seek path re-anchors on the page granules
-            ["issue28test.ogg"] = "libvorbis 2007 granule mis-count (issue #28)",
             // written by the C# 'OggVorbisEncoder' package; the EOS page's granule overstates the audio by 336 samples
             // (acknowledged as an 'encoder-produced granule-position defect' in Issue40RegressionTests)
             ["issue40test.ogg"] = "last-page granule overstated by 336 (issue #40 attachment)",
