@@ -127,3 +127,16 @@ ehthumbs.db
 Desktop.ini
 
 *.zip
+
+# Local scratch: A/B benchmark trees behind OPTIMIZATION_REVIEW.md, audit/plan notes.
+# Not part of the solution; never commit (they contain stale copies of library sources).
+/Bench/
+/PerfBench/
+/SafeMdctExperiment/
+/NVorbisBase/
+/NVorbisComb/
+/OPTIMIZATION_REVIEW.md
+/AUDIT.md
+/AUDIT2.md
+/PLAN.md
+/.unipi/
