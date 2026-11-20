@@ -176,6 +176,46 @@ namespace NVorbis.Tests
                     $"n={n} seed={seed} j={j}: got {buf[j]}, expected {reference[j]}");
         }
 
+        // Issue #83: MdctImpl writes its caller's buffer through Unsafe.Add cursors, so the
+        // only memory the transform may touch is the sampleCount samples it was handed. Every
+        // offset derives from n (validated above) — never from stream data — and the scratch
+        // buffer is sized from n. Sentinel elements past sampleCount catch any write outside
+        // the declared range for every legal block size, including the real decode case where
+        // the caller's buffer is the larger of the two block sizes. One shared Mdct walks the
+        // sizes largest-first so the [ThreadStatic] scratch is the oversized, reused one.
+        [Theory]
+        [InlineData(64)]
+        [InlineData(128)]
+        [InlineData(256)]
+        [InlineData(512)]
+        [InlineData(1024)]
+        [InlineData(2048)]
+        [InlineData(4096)]
+        [InlineData(8192)]
+        public void Reverse_NeverWritesOutsideSampleCount(int n)
+        {
+            const float Sentinel = 12345f;
+            const int Pad = 8; // caller buffer longer than sampleCount, as in StreamDecoder
+
+            var mdct = new Mdct();
+            var grow = MakeInput(8192);
+            mdct.Reverse(grow, 8192); // grow the reused [ThreadStatic] scratch to its largest size first
+
+            var buf = new float[n + Pad];
+            for (int i = 0; i < buf.Length; i++) buf[i] = Sentinel;
+            var input = MakeInput(n);
+            Array.Copy(input, buf, n);
+
+            mdct.Reverse(buf, n);
+
+            for (int i = n; i < buf.Length; i++)
+                Assert.True(buf[i] == Sentinel, $"n={n} wrote past sampleCount at index {i}: {buf[i]}");
+
+            var reference = RunReverse(n);
+            for (int i = 0; i < n; i++)
+                Assert.Equal(reference[i], buf[i]);
+        }
+
         [Theory]
         [InlineData(0)]
         [InlineData(32)]     // below Vorbis minimum
