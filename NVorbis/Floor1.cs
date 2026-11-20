@@ -1,6 +1,7 @@
 ﻿using NVorbis.Contracts;
 using System;
 using System.Collections.Generic;
+using System.IO;
 
 namespace NVorbis
 {
@@ -9,9 +10,11 @@ namespace NVorbis
     {
         class Data : IFloorData
         {
-            // 64 is the Vorbis spec's hard cap on floor1 partition points, not an arbitrary size -
-            // exploiting it keeps this allocation-free by construction. Don't swap for a dynamic collection.
-            internal readonly int[] Posts = new int[64];
+            // 65 is the Vorbis I spec's cap on floor1 points (§7.2.2: "Vector [floor1_x_list] is limited
+            // to a maximum length of 65 elements"), matching libvorbis's VIF_POSIT = 63 plus the two
+            // endpoints; Floor1.Init rejects anything above it. Not an arbitrary size - exploiting it keeps
+            // this allocation-free by construction. Don't swap for a dynamic collection.
+            internal readonly int[] Posts = new int[65];
             internal int PostCount;
 
             public bool ExecuteChannel => (ForceEnergy || PostCount > 0) && !ForceNoEnergy;
@@ -28,13 +31,14 @@ namespace NVorbis
 
         // One reusable Data per channel. Decode is single-threaded per decoder and Unpack is called at most
         // once per channel per packet (channel index is unique within a packet), so a channel-indexed pool
-        // avoids the per-packet Data + int[64] Posts allocation. Reset on reuse (see Unpack).
+        // avoids the per-packet Data + int[65] Posts allocation. Reset on reuse (see Unpack).
         Data[] _dataPool;
 
-        // Reused UnwrapPosts scratch (fixed 64-entry spec cap). Apply runs one channel at a time on a single
-        // decode thread, so a shared instance buffer replaces the per-packet-per-channel bool[64]/int[64].
-        readonly bool[] _stepFlags = new bool[64];
-        readonly int[] _finalY = new int[64];
+        // Reused UnwrapPosts scratch (fixed 65-entry spec cap, see Data.Posts). Apply runs one channel at a
+        // time on a single decode thread, so a shared instance buffer replaces the per-packet-per-channel
+        // bool[65]/int[65].
+        readonly bool[] _stepFlags = new bool[65];
+        readonly int[] _finalY = new int[65];
 
         static readonly int[] _rangeLookup = { 256, 128, 86, 64 };
         static readonly int[] _yBitsLookup = { 8, 7, 7, 6 };
@@ -67,6 +71,13 @@ namespace NVorbis
                 if (_classSubclasses[i] > 0)
                 {
                     _classMasterBookIndex[i] = (int)packet.ReadBits(8);
+                    // An 8-bit index against a codebook list that is typically ~1..16 long: Floor0/Mapping/
+                    // Mode's rule, i.e. a book that does not exist is a bad setup header, not an
+                    // IndexOutOfRangeException from the audio path.
+                    if (_classMasterBookIndex[i] >= codebooks.Length)
+                    {
+                        throw new InvalidDataException("Floor1 referenced a codebook that does not exist!");
+                    }
                     _classMasterbooks[i] = codebooks[_classMasterBookIndex[i]];
                 }
 
@@ -75,7 +86,14 @@ namespace NVorbis
                 for (int j = 0; j < _subclassBooks[i].Length; j++)
                 {
                     var bookNum = (int)packet.ReadBits(8) - 1;
-                    if (bookNum >= 0) _subclassBooks[i][j] = codebooks[bookNum];
+                    if (bookNum >= 0)
+                    {
+                        if (bookNum >= codebooks.Length)
+                        {
+                            throw new InvalidDataException("Floor1 referenced a codebook that does not exist!");
+                        }
+                        _subclassBooks[i][j] = codebooks[bookNum];
+                    }
                     _subclassBookIndex[i][j] = bookNum;
                 }
             }
@@ -102,6 +120,14 @@ namespace NVorbis
                 }
             }
             _xList = xList.ToArray();
+
+            // Spec cap: 65 points (§7.2.2), = libvorbis's VIF_POSIT (63) + the two endpoints. The header
+            // syntax alone can encode 31 partitions × 8 dimensions + 2 = 250, and Data.Posts/_stepFlags/
+            // _finalY are sized to the spec cap, so reject above it here rather than in UnwrapPosts.
+            if (_xList.Length > 65)
+            {
+                throw new InvalidDataException("Floor1 has too many points!");
+            }
 
             // precalc the low and high neighbors (and init the sort table)
             _lNeigh = new int[xList.Count];
@@ -314,7 +340,26 @@ namespace NVorbis
 
             for (int i = 0; i < data.PostCount; i++)
             {
-                data.Posts[i] = finalY[i];
+                // Clamp to [0, _range - 1] in post units. Apply multiplies each post by _multiplier to index
+                // the 256-entry inverse-dB table, and posts come straight off the bitstream (a delta post
+                // is a codebook symbol, so unbounded); the widest pair is _range 86 × mult 3 = 258, and 85×3
+                // = 255 is the last table entry. Clamping here, in the loop that already copies the posts
+                // back, covers the endpoint posts, the delta path and the range/multiplier pairs in one
+                // place. libvorbis guards the same lookup by clamping the multiplied index to [0,255]
+                // (floor1_inverse2): for the 256/128/86 pairs the two clamps land on the same table entry
+                // (127×3 → 255 = 85×3), and for 64×4 a saturated delta lands on table[252] where libvorbis
+                // uses table[255] - both the top of the curve, 6% apart, and unreachable for anything an
+                // encoder emits, since that pair reads its posts with 6 bits (63 = the cap).
+                var y = finalY[i];
+                if (y < 0)
+                {
+                    y = 0;
+                }
+                else if (y >= _range)
+                {
+                    y = _range - 1;
+                }
+                data.Posts[i] = finalY[i] = y;
             }
 
             return stepFlags;

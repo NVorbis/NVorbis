@@ -73,6 +73,16 @@ namespace NVorbis
             if (Dimensions < 1) throw new InvalidDataException("Codebook had invalid dimension count!");
             Entries = (int)packet.ReadBits(24);
 
+            // Bounds every allocation below before it happens. libvorbis's rule (codebook.c:
+            // ilog(dim) + ilog(entries) > 24): it caps _lengths at Entries ints and the lookup table at
+            // Entries * Dimensions floats, a product InitLookupTable computes as a plain int - unbounded,
+            // a 10-byte header wraps it negative (OverflowException) or asks for gigabytes (OOM). The
+            // shipped fixtures max out at dim*entries = 256, so this rejects nothing real.
+            if (Dimensions > 32 || Utils.ilog(Dimensions) + Utils.ilog(Entries) > 24)
+            {
+                throw new InvalidDataException("Codebook had an implausible entry count!");
+            }
+
             // init the storage
             _lengths = new int[Entries];
 
@@ -92,14 +102,30 @@ namespace NVorbis
                 var len = (int)packet.ReadBits(5) + 1;
                 for (var i = 0; i < Entries;)
                 {
+                    // DataPacket.ReadBits has no EOF signal: past the end of a packet it returns 0. A
+                    // truncated header would then read cnt = 0, fill nothing, and spin here forever (a hang,
+                    // not a throw - nothing catches it). libvorbis's reader returns -1 at EOF and bails.
+                    if (packet.BitsRemaining < 1)
+                    {
+                        throw new InvalidDataException("Codebook lengths truncated!");
+                    }
+
                     var cnt = (int)packet.ReadBits(Utils.ilog(Entries - i));
+                    if (cnt < 1 || cnt > Entries - i)
+                    {
+                        throw new InvalidDataException("Codebook length count out of range!");
+                    }
 
                     while (--cnt >= 0)
                     {
                         _lengths[i++] = len;
                     }
 
-                    ++len;
+                    // ComputeCodewords' `available[]` is indexed by code length and is 32 long.
+                    if (++len > 32)
+                    {
+                        throw new InvalidDataException("Codebook codeword too long!");
+                    }
                 }
                 total = 0;
                 sparse = false;
@@ -314,6 +340,12 @@ namespace NVorbis
 
             // nope, not possible... run through the overflow nodes
             data = (int)packet.TryPeekBits(_maxBits, out _);
+
+            // No overflow list means every code the prefix table can peek is short enough to be in it, so
+            // a peek that found nothing is a code this book does not define: a bad packet, reported the
+            // same way as the exhausted-book case below. (A *complete* code fills every table slot, so
+            // only an incomplete - corrupt - codebook reaches here with a null list.)
+            if (_overflowList == null) return -1;
 
             for (var i = 0; i < _overflowList.Count; i++)
             {

@@ -231,6 +231,14 @@ namespace NVorbis
         {
             var len = (int)packet.ReadBits(32);
 
+            // Bound the buffer by the bits actually left BEFORE allocating: the length is 32 stream bits,
+            // so an unbounded check-after-allocate lets a 4-byte header ask for 256 MB (and the read that
+            // detects the shortfall happens too late to un-allocate it).
+            if (len < 0 || len > packet.BitsRemaining / 8)
+            {
+                throw new InvalidDataException("String length exceeds packet!");
+            }
+
             if(len == 0)
             {
                 return string.Empty;
@@ -269,6 +277,14 @@ namespace NVorbis
                 return false;
             }
 
+            // The spec allows 1..255 channels; zero divides by zero in Read (count / _channels) and a
+            // zero sample rate makes TotalTime TimeSpan(Infinity). Reject at the header, where the caller
+            // gets the documented ArgumentException, not a DivideByZeroException from Read.
+            if (_channels < 1 || _sampleRate < 1)
+            {
+                return false;
+            }
+
             if (NominalBitrate == 0 && UpperBitrate > 0 && LowerBitrate > 0)
             {
                 NominalBitrate = (UpperBitrate + LowerBitrate) / 2;
@@ -289,7 +305,15 @@ namespace NVorbis
 
             _vendor = ReadString(packet);
 
-            _comments = new string[packet.ReadBits(32)];
+            // Each comment costs at least its own 32-bit length field, so the count cannot exceed the
+            // bits left divided by 32. Same reason as ReadString: bound before allocating.
+            var commentCount = (int)packet.ReadBits(32);
+            if (commentCount < 0 || commentCount > packet.BitsRemaining / 32)
+            {
+                throw new InvalidDataException("Comment count exceeds packet!");
+            }
+
+            _comments = new string[commentCount];
             for (var i = 0; i < _comments.Length; i++)
             {
                 _comments[i] = ReadString(packet);
@@ -657,24 +681,35 @@ namespace NVorbis
                     else
                     {
                         // if we get here, we should have a good packet; decode it and add it to the buffer
-                        var mode = _modes[(int)packet.ReadBits(_modeFieldBits)];
-                        if (_nextPacketBuf == null)
+                        var modeIdx = (int)packet.ReadBits(_modeFieldBits);
+                        // Same rule as GetPacketGranules: _modeFieldBits = ilog(modes-1) can encode indices
+                        // past the mode array (a stream with a non-power-of-two mode count), and an audio
+                        // packet naming one is a bad packet, not an IndexOutOfRangeException out of Read().
+                        if (modeIdx < 0 || modeIdx >= _modes.Length)
                         {
-                            _nextPacketBuf = new float[_channels][];
-                            for (var i = 0; i < _channels; i++)
+                            bitsRemaining = packet.BitsRead + packet.BitsRemaining;
+                        }
+                        else
+                        {
+                            var mode = _modes[modeIdx];
+                            if (_nextPacketBuf == null)
                             {
-                                _nextPacketBuf[i] = new float[_block1Size];
+                                _nextPacketBuf = new float[_channels][];
+                                for (var i = 0; i < _channels; i++)
+                                {
+                                    _nextPacketBuf[i] = new float[_block1Size];
+                                }
                             }
+                            if (mode.Decode(packet, _nextPacketBuf, out packetStartindex, out packetValidLength, out packetTotalLength))
+                            {
+                                // per the spec, do not decode more samples than the last granulePosition
+                                framePosition = packet.GranulePosition;
+                                bitsRead = packet.BitsRead;
+                                bitsRemaining = packet.BitsRemaining;
+                                return _nextPacketBuf;
+                            }
+                            bitsRemaining = packet.BitsRead + packet.BitsRemaining;
                         }
-                        if (mode.Decode(packet, _nextPacketBuf, out packetStartindex, out packetValidLength, out packetTotalLength))
-                        {
-                            // per the spec, do not decode more samples than the last granulePosition
-                            framePosition = packet.GranulePosition;
-                            bitsRead = packet.BitsRead;
-                            bitsRemaining = packet.BitsRemaining;
-                            return _nextPacketBuf;
-                        }
-                        bitsRemaining = packet.BitsRead + packet.BitsRemaining;
                     }
                 }
                 return null;

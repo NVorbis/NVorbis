@@ -40,7 +40,15 @@ namespace NVorbis
             _end = (int)packet.ReadBits(24);
             _partitionSize = (int)packet.ReadBits(24) + 1;
             _classifications = (int)packet.ReadBits(6) + 1;
-            _classBook = codebooks[(int)packet.ReadBits(8)];
+            var classBookIndex = (int)packet.ReadBits(8);
+            // Floor0's rule: a book index past the stream's codebook list is a bad setup header. Without
+            // this the throw happens here on the setup path, and the same index reappears (bookNums below)
+            // from the decode path.
+            if (classBookIndex >= codebooks.Length)
+            {
+                throw new InvalidDataException("Residue0 referenced a codebook that does not exist!");
+            }
+            _classBook = codebooks[classBookIndex];
 
             _cascade = new int[_classifications];
             var acc = 0;
@@ -62,6 +70,10 @@ namespace NVorbis
             for (var i = 0; i < acc; i++)
             {
                 bookNums[i] = (int)packet.ReadBits(8);
+                if (bookNums[i] >= codebooks.Length)
+                {
+                    throw new InvalidDataException("Residue0 referenced a codebook that does not exist!");
+                }
                 if (codebooks[bookNums[i]].MapType == 0) throw new InvalidDataException();
             }
 
