@@ -102,16 +102,27 @@ namespace NVorbis
                 var len = (int)packet.ReadBits(5) + 1;
                 for (var i = 0; i < Entries;)
                 {
-                    // DataPacket.ReadBits has no EOF signal: past the end of a packet it returns 0. A
-                    // truncated header would then read cnt = 0, fill nothing, and spin here forever (a hang,
-                    // not a throw - nothing catches it). libvorbis's reader returns -1 at EOF and bails.
+                    // libvorbis's checks, in its order and with its meaning (codebook.c, ordered case):
+                    // `length > 32` is tested BEFORE the run is written, so a book whose last run is 32 bits
+                    // long - the longest legal codeword, the field is 5 bits + 1 - is accepted. The cap is
+                    // also what bounds this loop: a count of 0 is legal ("no codeword has this length", and
+                    // what libvorbis's encoder emits for a length it skips: it checks only
+                    // `num > entries - i`), so such a run advances only len. A truncated header reads as an
+                    // endless series of zero-count runs - DataPacket.ReadBits has no EOF signal, past the end
+                    // it returns 0 - so without the cap this loop spins forever, a hang no catch can reach.
+                    if (len > 32)
+                    {
+                        throw new InvalidDataException("Codebook codeword too long!");
+                    }
+
+                    // ... and the EOF itself, which libvorbis's reader reports as num == -1 and ours cannot.
                     if (packet.BitsRemaining < 1)
                     {
                         throw new InvalidDataException("Codebook lengths truncated!");
                     }
 
                     var cnt = (int)packet.ReadBits(Utils.ilog(Entries - i));
-                    if (cnt < 1 || cnt > Entries - i)
+                    if (cnt > Entries - i)
                     {
                         throw new InvalidDataException("Codebook length count out of range!");
                     }
@@ -121,11 +132,7 @@ namespace NVorbis
                         _lengths[i++] = len;
                     }
 
-                    // ComputeCodewords' `available[]` is indexed by code length and is 32 long.
-                    if (++len > 32)
-                    {
-                        throw new InvalidDataException("Codebook codeword too long!");
-                    }
+                    ++len;
                 }
                 total = 0;
                 sparse = false;
@@ -201,7 +208,10 @@ namespace NVorbis
         bool ComputeCodewords(bool sparse, int[] codewords, int[] codewordLengths, int[] len, int n, int[] values)
         {
             int i, k, m = 0;
-            uint[] available = new uint[32];
+            // 33, not 32: indexed by code length, and length 32 is legal (the length field is 5 bits + 1,
+            // and libvorbis's equivalent table is marker[33]). available[0] is the "no codeword slot left"
+            // sentinel, so index 32 must exist too.
+            uint[] available = new uint[33];
 
             for (k = 0; k < n; ++k) if (len[k] > 0) break;
             if (k == n) return true;

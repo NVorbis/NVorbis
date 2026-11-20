@@ -27,7 +27,10 @@ namespace NVorbis
                     Value = values[i],
                     Length = lengthList[i] <= 0 ? UNUSED_LENGTH : lengthList[i],
                     Bits = codeList[i],
-                    Mask = (1 << lengthList[i]) - 1,
+                    // 1 << 32 is 1 in C# (the shift count is taken mod 32), so the longest legal codeword
+                    // (32 bits, which lands here because MAX_TABLE_BITS is 10) would get mask 0 and match
+                    // every peek from the overflow list instead of matching its own 32 bits.
+                    Mask = lengthList[i] >= 32 ? -1 : (1 << lengthList[i]) - 1,
                 };
                 if (lengthList[i] > 0 && maxLen < lengthList[i])
                 {

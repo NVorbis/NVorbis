@@ -457,7 +457,6 @@ namespace NVorbis.Tests
         }
 
         [Theory]
-        [InlineData(0)] // a run of zero entries: the loop makes no progress
         [InlineData(3)] // a run longer than the entries remaining
         public void Codebook_OrderedLengthCountOutOfRange_Throws(int count)
         {
@@ -466,6 +465,91 @@ namespace NVorbis.Tests
                     .Write((ulong)count, Utils.ilog(2)).ToArray());
             var ex = Assert.Throws<InvalidDataException>(() => new Codebook().Init(packet, new Factory().CreateHuffman()));
             Assert.Contains("length count out of range", ex.Message);
+        }
+
+        [Fact]
+        public void Codebook_OrderedZeroLengthRuns_AreLegal()
+        {
+            // A count of 0 in an ordered tree means "no codeword has this length" and the length counter
+            // still increments: libvorbis's ordered case checks only num > entries - i (codebook.c), and
+            // that is how its encoder writes an ordered book that skips a length. Rejecting 0, as the first
+            // draft of the truncation fix did, rejects files the reference decoder plays.
+            // Here: entries 2, lengths 2 and 3 empty, both codewords at length 4.
+            var header = CodebookHeader(new BitWriter(), 1, 2)
+                .Write(1, 1 /* ordered */)
+                .Write(1, 5 /* starting length 2 */)
+                .Write(0, Utils.ilog(2))
+                .Write(0, Utils.ilog(2))
+                .Write(2, Utils.ilog(2))
+                .Write(0, 4 /* no lookup table */)
+                .ToArray();
+            var book = new Codebook();
+            book.Init(new ByteArrayPacket(header), new Factory().CreateHuffman());
+
+            // canonical codes for lengths [4, 4] = 0b0000 and 0b1000, peeks read LSB-first
+            Assert.Equal(0, book.DecodeScalar(new ByteArrayPacket(new byte[] { 0b0000_0000 })));
+            Assert.Equal(1, book.DecodeScalar(new ByteArrayPacket(new byte[] { 0b0000_1000 })));
+            Assert.Equal(-1, book.DecodeScalar(new ByteArrayPacket(new byte[] { 0b0000_0011 }))); // Kraft 2/16
+        }
+
+        [Fact]
+        public void Codebook_CodewordLength32_IsBuiltAndDecoded()
+        {
+            // 32 is the longest legal codeword (5-bit length field + 1) and libvorbis's codeword table is
+            // marker[33] (sharedbook.c _make_words). Two bugs lived here: ComputeCodewords' available[]
+            // was 32 long (IndexOutOfRangeException while reading the setup header), and Huffman built the
+            // overflow mask as (1 << 32) - 1, which is 0 in C# - a 32-bit code then matched every peek.
+            var header = CodebookHeader(new BitWriter(), 1, 2)
+                .Write(0, 1)         // unordered
+                .Write(0, 1)         // no unused entries
+                .Write(31, 5)        // length 32
+                .Write(31, 5)        // length 32
+                .Write(0, 4)         // no lookup table
+                .ToArray();
+            var book = new Codebook();
+            book.Init(new ByteArrayPacket(header), new Factory().CreateHuffman());
+
+            // canonical codes for two 32-bit codes: all zeros, and 1 << 31 (peeks are LSB-first, so the
+            // high bit arrives in the fourth byte)
+            Assert.Equal(0, book.DecodeScalar(new ByteArrayPacket(new byte[4])));
+            Assert.Equal(1, book.DecodeScalar(new ByteArrayPacket(new byte[] { 0, 0, 0, 0x80 })));
+            Assert.Equal(-1, book.DecodeScalar(new ByteArrayPacket(new byte[] { 0xFF, 0xFF, 0xFF, 0xFF })));
+        }
+
+        [Fact]
+        public void Codebook_OrderedRunAtLength32_IsAccepted()
+        {
+            // The length cap is checked BEFORE the run is written (libvorbis's order), not after: a book
+            // whose single run sits at the longest legal length, 32, is complete and must be accepted.
+            // Checking the cap after filling, as the first draft of this guard did, refused it.
+            var w = CodebookHeader(new BitWriter(), 1, 1).Write(1, 1 /* ordered */).Write(0, 5 /* start at 1 */);
+            for (var length = 1; length < 32; length++)
+            {
+                w.Write(0, Utils.ilog(1)); // lengths 1..31: no codewords at that length
+            }
+            w.Write(1, Utils.ilog(1)).Write(0, 4); // the one entry, at length 32
+
+            var book = new Codebook();
+            book.Init(new ByteArrayPacket(w.ToArray()), new Factory().CreateHuffman());
+
+            Assert.Equal(0, book.DecodeScalar(new ByteArrayPacket(new byte[4]))); // the canonical 32-bit code
+        }
+
+        [Fact]
+        public void Codebook_OrderedLengthPast32_Throws()
+        {
+            // Reaching length 33 takes 32 empty runs. The cap is checked before the run is written, so the
+            // entries at length 32 are legal and only the step past it is refused.
+            var w = CodebookHeader(new BitWriter(), 1, 1).Write(1, 1 /* ordered */).Write(0, 5 /* start at 1 */);
+            for (var length = 1; length <= 32; length++)
+            {
+                w.Write(0, Utils.ilog(1));
+            }
+            w.Write(1, Utils.ilog(1)).Write(0, 4);
+
+            var ex = Assert.Throws<InvalidDataException>(
+                () => new Codebook().Init(new ByteArrayPacket(w.ToArray()), new Factory().CreateHuffman()));
+            Assert.Contains("codeword too long", ex.Message);
         }
 
         [Fact]
