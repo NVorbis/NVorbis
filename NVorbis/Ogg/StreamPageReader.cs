@@ -207,11 +207,16 @@ namespace NVorbis.Ogg
                 {
                     if (!GetNextPageGranulePos(out pageGranulePos))
                     {
-                        // if we couldn't get a page because we're EOS, allow finding the last granulePos
-                        if (MaxGranulePosition < granulePos)
-                        {
-                            pageIndex = -1;
-                        }
+                        // Ran out of pages: the loop condition says the last page we saw ends at or before
+                        // `granulePos` and this is the page after it, so `granulePos` is at or past the last
+                        // granule the stream has -- one past its final sample (a page's granule position is
+                        // the END granule of its last completed packet, so the sample AT that granule lives on
+                        // the next page, which does not exist).  Report "not found" and let the caller treat it
+                        // as seeking past the end: the one-past-the-last index this used to hand back names a
+                        // page no one can read, and the packet walk said so with InvalidDataException.  (The
+                        // `MaxGranulePosition < granulePos` guard this replaces only covered the strictly-past
+                        // case, and the caller already handled that one.)
+                        pageIndex = -1;
                         break;
                     }
                 }
