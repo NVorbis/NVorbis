@@ -50,12 +50,18 @@ namespace NVorbis.Ogg
         /// <summary>
         /// Gets the number of bits in the container that are not associated with a logical stream.
         /// </summary>
-        public long WasteBits => _reader.WasteBits;
+        /// <remarks>
+        /// Both stat getters return 0 after <see cref="Dispose"/>: <see cref="VorbisReader"/>'s
+        /// <c>_containerReader?.ContainerBits ?? 0</c> stops at the container, so it cannot protect them and a
+        /// reader polled after disposal (a UI timer next to a <c>using</c> block) threw NullReferenceException
+        /// (AUDIT finding 10).
+        /// </remarks>
+        public long WasteBits => _reader?.WasteBits ?? 0;
 
         /// <summary>
         /// Gets the number of bits in the container that are strictly for framing of logical streams.
         /// </summary>
-        public long ContainerBits => _reader.ContainerBits;
+        public long ContainerBits => _reader?.ContainerBits ?? 0;
 
 
         /// <summary>
