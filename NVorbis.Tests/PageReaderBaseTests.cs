@@ -103,7 +103,7 @@ namespace NVorbis.Tests
         {
             // page 0 (BOS): lacing [255, 255] -> one 510-byte packet, continued by the next page
             // page 1 (continued): lacing [0, 5] -> the empty tail that ends it, then a 5-byte packet
-            var first = BuildOggPageWithLacing(0x2710, 0, -1L, isContinued: true, isBOS: true,
+            var first = BuildOggPageWithLacing(0x2710, 0, -1L, isContinued: false, isBOS: true,
                 new byte[] { 255, 255 }, new byte[510]);
             var second = BuildOggPageWithLacing(0x2710, 1, 1L, isContinued: true, isBOS: false,
                 new byte[] { 0, 5 }, new byte[] { 1, 2, 3, 4, 5 });
@@ -126,7 +126,7 @@ namespace NVorbis.Tests
         [Fact]
         public void PacketEndingOnThePageBoundary_EmptyContinuationPage_IsHandled()
         {
-            var first = BuildOggPageWithLacing(0x2711, 0, -1L, isContinued: true, isBOS: true,
+            var first = BuildOggPageWithLacing(0x2711, 0, -1L, isContinued: false, isBOS: true,
                 new byte[] { 255 }, new byte[255]);
             var middle = BuildOggPageWithLacing(0x2711, 1, 1L, isContinued: true, isBOS: false,
                 new byte[] { 255 }, new byte[255]);
@@ -144,6 +144,65 @@ namespace NVorbis.Tests
             var after = provider.GetNextPacket();
             Assert.NotNull(after);
             Assert.Equal(3 * 8, after.BitsRead + after.BitsRemaining);
+        }
+
+        // The empty tail alone ([0]) used to give the page PacketCount 0, so AddPage dropped the whole page; the
+        // [0, 5] shape is the same tail with a packet behind it. Both providers: the forward-only one has its
+        // own lacing walk and must agree.
+        [Theory]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        [InlineData(false, false)]
+        [InlineData(false, true)]
+        public void PacketEndingOnThePageBoundary_BothProviders(bool seekable, bool tailAlone)
+        {
+            var pages = new System.Collections.Generic.List<byte[]>
+            {
+                // flag 0x01 ("continues a packet") is wrong on a BOS page, so it is off here
+                BuildOggPageWithLacing(0x2712, 0, -1L, isContinued: false, isBOS: true, new byte[] { 255, 255 }, new byte[510]),
+            };
+            if (tailAlone)
+            {
+                pages.Add(BuildOggPageWithLacing(0x2712, 1, -1L, isContinued: true, isBOS: false, new byte[] { 0 }, new byte[0]));
+                pages.Add(BuildOggPageWithLacing(0x2712, 2, 1L, isContinued: false, isBOS: false, new byte[] { 5 }, new byte[] { 1, 2, 3, 4, 5 }));
+            }
+            else
+            {
+                pages.Add(BuildOggPageWithLacing(0x2712, 1, 1L, isContinued: true, isBOS: false, new byte[] { 0, 5 }, new byte[] { 1, 2, 3, 4, 5 }));
+            }
+
+            var ms = new MemoryStream();
+            foreach (var p in pages) ms.Write(p, 0, p.Length);
+            ms.Position = 0;
+            using var cr = new ContainerReader(seekable ? ms : new ForwardOnlyStream(ms), closeOnDispose: true);
+            Assert.True(cr.TryInit());
+            var provider = cr.GetStreams()[0];
+
+            var spanning = provider.GetNextPacket();
+            Assert.NotNull(spanning);
+            Assert.Equal(510 * 8, spanning.BitsRead + spanning.BitsRemaining);
+            spanning.Done();
+
+            var next = provider.GetNextPacket();
+            Assert.NotNull(next);
+            Assert.Equal(5 * 8, next.BitsRead + next.BitsRemaining);
+        }
+
+        private sealed class ForwardOnlyStream : Stream
+        {
+            private readonly Stream _inner;
+            public ForwardOnlyStream(Stream inner) => _inner = inner;
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => false;
+            public override long Length => throw new NotSupportedException();
+            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+            public override void Flush() { }
+            public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            protected override void Dispose(bool disposing) { if (disposing) _inner.Dispose(); base.Dispose(disposing); }
         }
 
         // lacing values, not a single <= 255-byte payload: BuildOggPage above covers the one-packet case.

@@ -68,7 +68,9 @@ namespace NVorbis.Ogg
             {
                 ttl += buf[27 + i];
             }
-            if (ttl == 0)
+            // ...except a continuation page whose data is only the empty tail ([0]) of a 255*n-byte packet: it
+            // carries that packet's terminator, and dropping it loses the packet (AUDIT finding 21)
+            if (ttl == 0 && !(((PageFlags)buf[5] & PageFlags.ContinuesPacket) != 0 && buf[26] > 0))
             {
                 return false;
             }
