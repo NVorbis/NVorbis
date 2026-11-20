@@ -138,6 +138,12 @@ namespace NVorbis
             if (n > 0 && Array.IndexOf(doNotDecodeChannel, false) != -1)
             {
                 var partitionCount = n / _partitionSize;
+                // Truncating, on purpose: a _end that is not a multiple of _partitionSize * class book
+                // dimensions drops the top partial partition (it stays zero), and WriteVectors' `steps`
+                // truncates the same way when partitionSize < dimensions. libvorbis rejects such a setup in
+                // residue0_setup (`end % (parts * partition_size) != 0`); the spec says round down, and
+                // adding the throw rejected 87 of this repo's own fixture tests, so the truncation IS the
+                // reference behavior here (AUDIT finding 18, refuted as originally written).
 
                 var partitionWords = (partitionCount + _classBook.Dimensions - 1) / _classBook.Dimensions;
 

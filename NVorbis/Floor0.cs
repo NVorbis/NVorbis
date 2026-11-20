@@ -6,6 +6,13 @@ using System.IO;
 namespace NVorbis
 {
     // Packed LSP values on dB amplittude and Bark frequency scale.  Virtually unused (libvorbis did not use past beta 4).  Probably untested.
+    //
+    // Confirmed untested against real streams (AUDIT finding 20): libvorbis stopped emitting floor0 before
+    // 1.0, none of the shipped .ogg fixtures uses it (floor1 serves all of them) and Floor0Tests drives
+    // single methods by reflection with hand-set fields, so no test runs Init against a real setup header.
+    // Kept because the spec defines it and a decoder may be complete -- but a refactor of this file has no
+    // safety net, and the setup-stage guards the floor1 / residue path got (AUDIT 6c) deliberately do not
+    // cover it: Floor0 has the same unchecked codebook-index gaps and nothing can prove a fix to them.
     class Floor0 : IFloor
     {
         class Data : IFloorData
