@@ -31,6 +31,13 @@ namespace NVorbis.Tests
         [InlineData("pop-2.ogg", 30)]
         [InlineData("3test.ogg", 200)]
         [InlineData("largefirstpage.ogg", 128)]
+        // The clamp's measure is `TotalFrames - (_currentPosition + count / _channels)`, so it is only as
+        // good as the position the seek left behind. issue6test.ogg's timeline starts at granule 63 (the
+        // _granuleOffset path, issue #35) and resonite6488test.ogg's has holes (issue #39 family): on both,
+        // a seeked drain must stop at the same TotalFrames a linear decode stops at, not drift by the
+        // offset, the hole, or one block.
+        [InlineData("issue6test.ogg", 100)]
+        [InlineData("resonite6488test.ogg", 300)]
         public void SeekNearEnd_ReadPastTheEnd_StopsAtTotalFrames(string file, int framesWanted)
         {
             var path = TestFile(file);
@@ -49,7 +56,10 @@ namespace NVorbis.Tests
             var total = reader.TotalFrames;
 
             reader.SeekTo(total - framesWanted, SeekOrigin.Begin);
-            var buf = new float[256 * channels];
+            // One call, asking for every remaining frame: a single Read must deliver the whole tail (the
+            // point of the clamp is that the read STOPS there, too -- a short read is as much a symptom as
+            // an over-long one).
+            var buf = new float[framesWanted * channels];
             var got = reader.ReadSamples(buf, 0, buf.Length);
 
             Assert.Equal(framesWanted * channels, got);
