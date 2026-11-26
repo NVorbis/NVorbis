@@ -48,6 +48,17 @@ namespace NVorbis
 
         private float[][] _nextPacketBuf;
         private float[][] _prevPacketBuf;
+
+        // The two packet buffers, allocated once when the block sizes are known and handed out by
+        // GetFreePacketBuffer(). ResetDecoder() drops the two references (several of them are load-bearing
+        // state, see IsEndOfStream) but never the arrays, so a seek does not throw away 2 * channels *
+        // block1Size floats for the next decode to reallocate.
+        private float[][] _packetBufA;
+        private float[][] _packetBufB;
+
+        // Cached so a seek doesn't allocate a method-group delegate for the granule-count callback.
+        private readonly GetPacketGranuleCount _getPacketGranules;
+
         private int _prevPacketStart;
         private int _prevPacketEnd;
         private int _prevPacketStop;
@@ -67,6 +78,7 @@ namespace NVorbis
             _factory = factory ?? throw new ArgumentNullException(nameof(factory));
 
             _stats = new StreamStats();
+            _getPacketGranules = GetPacketGranules;
 
             _currentPosition = 0L;
             ClipSamples = true;
@@ -114,7 +126,7 @@ namespace NVorbis
                 {
                     // Clamp >= 0: block-size accounting across the first packet boundary can make the raw
                     // start slightly negative, but Vorbis has no begin-trim, so the stream begins at 0.
-                    _granuleOffset = Math.Max(0, _packetProvider.PeekTo(_firstAudioPage, _firstAudioPacket, GetPacketGranules));
+                    _granuleOffset = Math.Max(0, _packetProvider.PeekTo(_firstAudioPage, _firstAudioPacket, _getPacketGranules));
                 }
                 catch (ArgumentOutOfRangeException)
                 {
@@ -384,9 +396,31 @@ namespace NVorbis
             // save off the number of bits to read to determine packet mode
             _modeFieldBits = Utils.ilog(_modes.Length - 1);
 
+            // Both block sizes are known now, so the two packet buffers exist before the first packet is
+            // decoded: the decode ping-pongs between them and a seek reuses them (see ResetDecoder).
+            _packetBufA = CreatePacketBuffer();
+            _packetBufB = CreatePacketBuffer();
+
             _stats.AddPacket(-1, packet.BitsRead, packet.BitsRemaining, packet.ContainerOverheadBits);
 
             return true;
+        }
+
+        private float[][] CreatePacketBuffer()
+        {
+            var buf = new float[_channels][];
+            for (var i = 0; i < _channels; i++)
+            {
+                buf[i] = new float[_block1Size];
+            }
+            return buf;
+        }
+
+        // Whichever buffer isn't holding the previous packet's data (the decode overlap-adds the previous
+        // packet into the one being decoded, so the two must never alias).
+        private float[][] GetFreePacketBuffer()
+        {
+            return ReferenceEquals(_prevPacketBuf, _packetBufA) ? _packetBufB : _packetBufA;
         }
 
         #endregion
@@ -694,11 +728,7 @@ namespace NVorbis
                             var mode = _modes[modeIdx];
                             if (_nextPacketBuf == null)
                             {
-                                _nextPacketBuf = new float[_channels][];
-                                for (var i = 0; i < _channels; i++)
-                                {
-                                    _nextPacketBuf[i] = new float[_block1Size];
-                                }
+                                _nextPacketBuf = GetFreePacketBuffer();
                             }
                             if (mode.Decode(packet, _nextPacketBuf, out packetStartindex, out packetValidLength, out packetTotalLength))
                             {
@@ -805,7 +835,7 @@ namespace NVorbis
                 // can be slightly negative at begin-of-stream (block-size accounting); flooring it to 0 is
                 // Vorbis begin-of-stream normalization and must match _granuleOffset, or a seek to BOS rolls
                 // forward by |raw| and skips the first samples (issue #35).
-                pos = Math.Max(0, _packetProvider.SeekTo(target, 1, GetPacketGranules));
+                pos = Math.Max(0, _packetProvider.SeekTo(target, 1, _getPacketGranules));
                 rollForward = (int)(target - pos);
             }
             catch (ArgumentOutOfRangeException)
@@ -830,7 +860,7 @@ namespace NVorbis
                 {
                     try
                     {
-                        pos = Math.Max(0, _packetProvider.SeekTo(target, 0, GetPacketGranules));
+                        pos = Math.Max(0, _packetProvider.SeekTo(target, 0, _getPacketGranules));
                         rollForward = (int)(target - pos);
                         preRolled = false;
                         recovered = true;
