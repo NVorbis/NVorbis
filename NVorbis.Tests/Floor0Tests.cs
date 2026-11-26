@@ -204,11 +204,11 @@ namespace NVorbis.Tests
                 .Write(0, 8)        // codebooks[0] index
                 .ToArray();
 
-        private static Floor0 MakeInitializedFloor0(int blockSize, out ICodebook[] codebooks)
+        private static Floor0 MakeInitializedFloor0(int blockSize, out ICodebook[] codebooks, int channels = 1)
         {
             codebooks = new ICodebook[] { new FakeCodebook(dimensions: 1, entries: new[] { 0, 0, 0, 0, 0, 0, 0, 0 }) };
             var floor0 = new Floor0();
-            floor0.Init(new ByteArrayPacket(MakeInitPacket()), channels: 1, blockSize, blockSize, codebooks);
+            floor0.Init(new ByteArrayPacket(MakeInitPacket()), channels, blockSize, blockSize, codebooks);
             return floor0;
         }
 
@@ -266,6 +266,33 @@ namespace NVorbis.Tests
             floor0.Apply(data, blockSize, residue);
 
             Assert.All(residue, sample => Assert.Equal(0f, sample));
+        }
+
+        // Floor0 pools one Data per channel (issue #85: the pooled Data + float[order + 1] were a per-packet,
+        // per-channel allocation). Reuse is only safe if Unpack puts a reused instance back into the state a
+        // fresh one starts in -- Mapping.DecodePacket sets ForceEnergy/ForceNoEnergy on the instance it was
+        // handed, and those are exactly the fields Unpack must clear. No shipped fixture uses floor0 (AUDIT
+        // finding 20), so this is the pin the allocation gate cannot provide for this file.
+        [Fact]
+        public void Unpack_ReusesOneDataPerChannel_AndResetsTheReusedState()
+        {
+            const int blockSize = 1024;
+            var floor0 = MakeInitializedFloor0(blockSize, out _, channels: 2);
+
+            var first = floor0.Unpack(new ByteArrayPacket(new BitWriter().Write(40, 6).Write(0, 1).ToArray()), blockSize, 0);
+            var other = floor0.Unpack(new ByteArrayPacket(new BitWriter().Write(40, 6).Write(0, 1).ToArray()), blockSize, 1);
+            Assert.NotSame(first, other);
+            Assert.True(first.ExecuteChannel);
+
+            first.ForceEnergy = true;
+            first.ForceNoEnergy = true;
+
+            // Amp = 0 => a fresh Data would report no energy
+            var again = floor0.Unpack(new ByteArrayPacket(new BitWriter().Write(0, 6).Write(0, 1).ToArray()), blockSize, 0);
+            Assert.Same(first, again);
+            Assert.False(again.ForceEnergy);
+            Assert.False(again.ForceNoEnergy);
+            Assert.False(again.ExecuteChannel);
         }
 
         [Theory]

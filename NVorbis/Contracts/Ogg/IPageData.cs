@@ -19,6 +19,13 @@ namespace NVorbis.Contracts.Ogg
         // packet's total up front (its portion on each continuation page is that page's packet[0]).
         int FirstPacketLength { get; }
 
-        Memory<byte>[] GetPackets();
+        /// <summary>
+        /// Gets the data of one packet of the current page, or <see cref="Memory{T}.Empty"/> if the page has no such packet.
+        /// </summary>
+        /// <remarks>
+        /// The returned memory is a view of the reader's page buffer: it is only valid until the next page is read
+        /// into that buffer, so a caller must copy what it needs to keep.
+        /// </remarks>
+        Memory<byte> GetPacket(int packetIndex);
     }
 }

@@ -8,7 +8,15 @@ namespace NVorbis.Contracts.Ogg
 
         void AddPage();
 
-        Memory<byte>[] GetPagePackets(int pageIndex);
+        /// <summary>
+        /// Gets the data of one packet of the given page, or <see cref="Memory{T}.Empty"/> if that page has no such packet.
+        /// </summary>
+        /// <remarks>
+        /// The returned memory is a view of the page reader's shared page buffer: it is only valid until the next
+        /// page is read into that buffer, so a caller must fetch a packet's bytes when it consumes the packet, not
+        /// when it learns the packet exists.
+        /// </remarks>
+        Memory<byte> GetPagePacket(int pageIndex, int packetIndex);
 
         int FindPage(long granulePos);
 

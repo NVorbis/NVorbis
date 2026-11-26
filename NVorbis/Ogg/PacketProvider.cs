@@ -17,6 +17,18 @@ namespace NVorbis.Ogg
         private Packet _lastPacket;
         private int _nextPacketPageIndex;
         private int _nextPacketPacketIndex;
+
+        // Two Packet instances per provider, reused: _packet backs GetNextPacket()/PeekNextPacket() (the reads, and
+        // the packet cached as _lastPacket), _seekPacket the packets built by the granule-counting walks a seek
+        // does. A packet handed out by the provider is therefore valid only until the provider creates its next one.
+        private readonly Packet _packet;
+        private readonly Packet _seekPacket;
+
+        // Granule positions of the packets of the page a seek resolves (a page holds at most 255 packets), reused
+        // across seeks. GetTargetPageInfo writes every entry in [0, packetCount) before FindPacket reads them, and
+        // the length travels with it as gpsCount, so the reused array needs no clearing.
+        private readonly long[] _seekGranules = new long[255];
+
         // Begin-of-stream anchor: the (page, packet) where decodable content starts.  The codec declares it
         // explicitly via SetContentStart -- it captures the position from CurrentPage/CurrentPacket right after
         // consuming its header packets.  The container never INFERS where content begins from page flags;
@@ -51,6 +63,9 @@ namespace NVorbis.Ogg
             _reader = reader ?? throw new ArgumentNullException(nameof(reader));
 
             StreamSerial = streamSerial;
+
+            _packet = new Packet(this);
+            _seekPacket = new Packet(this);
         }
 
         public long GetGranuleCount()
@@ -135,8 +150,8 @@ namespace NVorbis.Ogg
         {
             _reader.GetPage(pageIndex, out _, out _, out var isContinuation, out _, out _, out _);
             var firstRealPacket = isContinuation ? 1 : 0;
-            var (gps, endGP) = GetTargetPageInfo(pageIndex, firstRealPacket, 0, getPacketGranuleCount);
-            return packetIndex < gps.Length ? gps[packetIndex] : endGP;
+            var (gps, gpsCount, endGP) = GetTargetPageInfo(pageIndex, firstRealPacket, 0, getPacketGranuleCount);
+            return packetIndex < gpsCount ? gps[packetIndex] : endGP;
         }
 
         // Resolves the target page/packet and its start granule without mutating the read cursor.
@@ -223,7 +238,7 @@ namespace NVorbis.Ogg
             }
         }
 
-        private (long[] gps, long endGP) GetTargetPageInfo(int pageIndex, int firstRealPacket, int lastPagePacketLength, GetPacketGranuleCount getPacketGranuleCount)
+        private (long[] gps, int gpsCount, long endGP) GetTargetPageInfo(int pageIndex, int firstRealPacket, int lastPagePacketLength, GetPacketGranuleCount getPacketGranuleCount)
         {
             if (!_reader.GetPage(pageIndex, out var pageGranulePos, out var isResync, out var isContinuation, out var isContinued, out var packetCount, out _))
             {
@@ -237,7 +252,7 @@ namespace NVorbis.Ogg
             }
 
             // get the granule positions of all packets in the page
-            var gps = new long[packetCount];
+            var gps = _seekGranules;
             var endGP = pageGranulePos;
             for (var i = packetCount - 1; i >= firstRealPacket; i--)
             {
@@ -260,7 +275,7 @@ namespace NVorbis.Ogg
                 endGP -= lastPagePacketLength;
             }
 
-            return (gps, endGP);
+            return (gps, packetCount, endGP);
         }
 
         // Three deliberately narrow, evidence-based cases when calculated end-granule != next page's stored
@@ -268,7 +283,7 @@ namespace NVorbis.Ogg
         // GranuleDiscrepancyHandler -- the container stays codec-agnostic), (2) a positive discrepancy the
         // codec doesn't claim: a genuine spliced-timeline hole, (3) a negative discrepancy: EOS-clip over-count.
         // A fourth scenario found in the wild should be a fourth explicit case, not folded into these.
-        private int FindPacket(long[] gps, long endGP, long lastPageGranulePos, int lastPagePacketLength, ref long granulePos)
+        private int FindPacket(long[] gps, int gpsCount, long endGP, long lastPageGranulePos, int lastPagePacketLength, ref long granulePos)
         {
             // check for a positive discrepancy the codec may want to account for...
             if (endGP != lastPageGranulePos)
@@ -300,7 +315,7 @@ namespace NVorbis.Ogg
                     // granule of the page's first packet -- the value returned when the target lands on that
                     // packet -- so it must take the same shift, or that one seek rolls forward by the
                     // over-count and plays audio from that far into the stream.
-                    for (var i = 0; i < gps.Length; i++)
+                    for (var i = 0; i < gpsCount; i++)
                     {
                         gps[i] -= diff;
                     }
@@ -309,7 +324,7 @@ namespace NVorbis.Ogg
             }
 
             // finally, find the packet with the requested granulePos
-            for (var i = 0; i < gps.Length; i++)
+            for (var i = 0; i < gpsCount; i++)
             {
                 if (gps[i] >= granulePos)
                 {
@@ -330,10 +345,10 @@ namespace NVorbis.Ogg
             var (lastPageGranulePos, lastPagePacketLength, firstRealPacket) = GetPreviousPageInfo(pageIndex, getPacketGranuleCount);
 
             // now get the info on the target page
-            var (gps, endGP) = GetTargetPageInfo(pageIndex, firstRealPacket, lastPagePacketLength, getPacketGranuleCount);
+            var (gps, gpsCount, endGP) = GetTargetPageInfo(pageIndex, firstRealPacket, lastPagePacketLength, getPacketGranuleCount);
 
             // finally figure out which packet in our known info we need to use
-            var packetIndex = FindPacket(gps, endGP, lastPageGranulePos, lastPagePacketLength, ref granulePos);
+            var packetIndex = FindPacket(gps, gpsCount, endGP, lastPageGranulePos, lastPagePacketLength, ref granulePos);
 
             // then apply the preRoll (but only if we're not seeking into the first packet, which is its own preRoll)
             if (endGP > 0 || packetIndex > 1)
@@ -423,16 +438,32 @@ namespace NVorbis.Ogg
         // gone (a stream truncated mid-packet, with no EOS page); see the walk below.
         private Packet CreatePacket(ref int pageIndex, ref int packetIndex, bool advance, long granulePos, bool isResync, bool isContinued, int packetCount, int pageOverhead, bool countGranulesOnly = false)
         {
-            // save off the packet data for the initial packet
-            var firstPacketData = _reader.GetPagePackets(pageIndex)[packetIndex];
+            // Reuse an instance instead of allocating one: the advancing one (the reads, and the packet cached as
+            // _lastPacket) and the other one (the granule-counting walks a seek does). Its data parts are added to
+            // the instance's own list, and its bytes are fetched lazily when it is read -- see Packet.EnsureData --
+            // because the continuation walk below moves the page reader's shared page buffer.
+            var packet = advance ? _packet : _seekPacket;
+            if (advance)
+            {
+                // The cached packet IS the instance being rebuilt, so the cache is void from now on.
+                _lastPacket = null;
+            }
+            packet.Init(isResync);
+
+            var parts = packet.DataParts;
             var firstPart = (pageIndex << 8) | packetIndex;
+            parts.Add(firstPart);
+
+            // The first part's byte count is taken now (the page it lives on is the reader's current page, so this
+            // is a slice of a buffer that is already in memory); the continuation parts' lengths come from the
+            // segment tables the walk below reads. Together they are the packet's exact total, which TotalBits
+            // reports without having to have read every part.
+            var dataBytes = _reader.GetPagePacket(pageIndex, packetIndex).Length;
 
             // make sure we handle continuations
             bool isLastPacket;
             bool isFirstPacket;
             var finalPage = pageIndex;
-            int[] extraParts = null;
-            int extraDataBytes = 0;
 
             if (isContinued && packetIndex == packetCount - 1)
             {
@@ -447,7 +478,6 @@ namespace NVorbis.Ogg
 
                 // go read the next page(s) that include this packet
                 var contPageIdx = pageIndex;
-                List<int> extraList = null;
                 while (isContinued)
                 {
                     if (!_reader.GetPage(++contPageIdx, out granulePos, out isResync, out var isContinuation, out isContinued, out packetCount, out var contPageOverhead))
@@ -486,12 +516,9 @@ namespace NVorbis.Ogg
                     // track the continuation page and its contribution to the packet's total length.
                     // The continued portion is always packet[0] of the continuation page, whose byte
                     // length GetPage just derived from the segment table (no page-body read).
-                    if (extraList == null) extraList = new List<int>();
-                    extraList.Add(contPageIdx << 8);
-                    extraDataBytes += _reader.LastPageFirstPacketLength;
+                    parts.Add(contPageIdx << 8);
+                    dataBytes += _reader.LastPageFirstPacketLength;
                 }
-
-                extraParts = extraList?.ToArray();
 
                 // we're now the first packet in the final page, so we'll act like it...
                 isLastPacket = packetCount == 1;
@@ -505,10 +532,7 @@ namespace NVorbis.Ogg
                 isLastPacket = packetIndex == packetCount - 1;
             }
 
-            // create the packet instance — avoid List<int> allocation for the common single-page case
-            var packet = extraParts != null
-                ? new Packet(firstPart, extraParts, extraDataBytes, this, firstPacketData)
-                : new Packet(firstPart, this, firstPacketData);
+            packet.SetDataByteCount(dataBytes);
             packet.IsResync = isResync;
 
             // if it's the first packet, associate the container overhead with it
@@ -564,12 +588,7 @@ namespace NVorbis.Ogg
             var pageIndex = (pagePacketIndex >> 8) & 0xFFFFFF;
             var packetIndex = pagePacketIndex & 0xFF;
 
-            var packets = _reader.GetPagePackets(pageIndex);
-            if (packetIndex < packets.Length)
-            {
-                return packets[packetIndex];
-            }
-            return Memory<byte>.Empty;
+            return _reader.GetPagePacket(pageIndex, packetIndex);
         }
 
         void IPacketReader.InvalidatePacketCache(IPacket packet)

@@ -60,8 +60,15 @@ namespace NVorbis.Contracts
     /// <remarks>
     /// Thread safety: a single <see cref="IPacketProvider"/> instance is NOT safe for concurrent use --
     /// the caller must serialize all access to it (reading packets, querying length/position, and seeking).
-    /// Distinct providers obtained from the same container (one per logical stream) may be driven
-    /// concurrently on separate threads.
+    /// Distinct providers obtained from the same container (one per logical stream) are NOT safe to drive
+    /// concurrently either: they share the container's page buffer, so a page read for one logical stream
+    /// overwrites the bytes a packet of another logical stream is pointing at. Drive every provider of one
+    /// container from a single thread, or copy a packet's bytes out before letting another stream read.
+    /// <para>
+    /// Lifetime: a packet handed out by <see cref="GetNextPacket"/> or <see cref="PeekNextPacket"/> is a
+    /// pooled instance, valid until the provider creates its next packet; the Ogg container's packets are
+    /// also views of that container's page buffer, so read a packet while you hold it.
+    /// </para>
     /// </remarks>
     public interface IPacketProvider
     {
@@ -96,12 +103,20 @@ namespace NVorbis.Contracts
         /// Gets the next packet in the stream and advances to the next packet position.
         /// </summary>
         /// <returns>The <see cref="IPacket"/> instance for the next packet if available, otherwise <see langword="null"/>.</returns>
+        /// <remarks>
+        /// The returned instance is pooled: a later call that creates a packet reuses it, so read what you need
+        /// from it before asking for the next one, and call <see cref="IPacket.Done"/> when finished with it.
+        /// </remarks>
         IPacket GetNextPacket();
 
         /// <summary>
         /// Gets the next packet in the stream without advancing to the next packet position.
         /// </summary>
         /// <returns>The <see cref="IPacket"/> instance for the next packet if available, otherwise <see langword="null"/>.</returns>
+        /// <remarks>
+        /// The returned instance is pooled: a later call that creates a packet reuses it, so read what you need
+        /// from it before asking for the next one, and call <see cref="IPacket.Done"/> when finished with it.
+        /// </remarks>
         IPacket PeekNextPacket();
 
         /// <summary>

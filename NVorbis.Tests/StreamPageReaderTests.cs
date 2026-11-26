@@ -11,7 +11,7 @@ namespace NVorbis.Tests
         private sealed class MockPageData : IPageData
         {
             public int ReadPageAtCallCount;
-            public int GetPacketsCallCount;
+            public int GetPacketCallCount;
 
             // Fixed page state: a single non-continued audio page at offset 100
             public long PageOffset => 100;
@@ -31,12 +31,16 @@ namespace NVorbis.Tests
             public bool Release() => true;
             public bool ReadNextPage() => false;
             public bool ReadPageAt(long offset) { ReadPageAtCallCount++; return true; }
-            public Memory<byte>[] GetPackets() { GetPacketsCallCount++; return new[] { new Memory<byte>(new byte[] { 0x01, 0x02 }) }; }
+            public Memory<byte> GetPacket(int packetIndex)
+            {
+                GetPacketCallCount++;
+                return packetIndex == 0 ? new Memory<byte>(new byte[] { 0x01, 0x02 }) : Memory<byte>.Empty;
+            }
             public void Dispose() { }
         }
 
         [Fact]
-        public void GetPage_ReadsHeaderOnly_GetPagePacketsMaterializesBodyOnce()
+        public void GetPage_ReadsHeaderOnly_GetPagePacketAsksForBytesOnDemand()
         {
             var mock = new MockPageData();
             var spr = new StreamPageReader(mock, mock.StreamSerial);
@@ -48,15 +52,11 @@ namespace NVorbis.Tests
             // touch pages for their granule/flags and never consume packets, so forcing a body
             // read here would add avoidable I/O per walked page.
             spr.GetPage(0, out _, out _, out _, out _, out _, out _);
-            Assert.Equal(0, mock.GetPacketsCallCount);
+            Assert.Equal(0, mock.GetPacketCallCount);
 
-            // GetPagePackets materializes the body exactly once, on demand.
-            spr.GetPagePackets(0);
-            Assert.Equal(1, mock.GetPacketsCallCount);
-
-            // a second GetPagePackets for the same page hits the cache — still one body read.
-            spr.GetPagePackets(0);
-            Assert.Equal(1, mock.GetPacketsCallCount);
+            // GetPagePacket is what asks the page reader for packet bytes.
+            spr.GetPagePacket(0, 0);
+            Assert.Equal(1, mock.GetPacketCallCount);
         }
 
         [Fact]
@@ -67,10 +67,10 @@ namespace NVorbis.Tests
             spr.AddPage();
 
             spr.GetPage(0, out _, out _, out _, out _, out _, out _);
-            var packets = spr.GetPagePackets(0);
+            var packet = spr.GetPagePacket(0, 0);
 
-            Assert.Single(packets);
-            Assert.Equal(new byte[] { 0x01, 0x02 }, packets[0].ToArray());
+            Assert.Equal(new byte[] { 0x01, 0x02 }, packet.ToArray());
+            Assert.True(spr.GetPagePacket(0, 1).IsEmpty); // no such packet on the page
         }
     }
 }

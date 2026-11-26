@@ -59,8 +59,8 @@ namespace NVorbis.Tests
                 return false;
             }
 
-            public Memory<byte>[] GetPagePackets(int pageIndex) =>
-                new[] { new Memory<byte>(new byte[1]) };
+            public Memory<byte> GetPagePacket(int pageIndex, int packetIndex) =>
+                new Memory<byte>(new byte[1]);
 
             public void AddPage() { }
             public void SetEndOfStream() { }
@@ -114,8 +114,8 @@ namespace NVorbis.Tests
                 return false;
             }
 
-            public Memory<byte>[] GetPagePackets(int pageIndex) =>
-                new[] { new Memory<byte>(new byte[1]), new Memory<byte>(new byte[1]) };
+            public Memory<byte> GetPagePacket(int pageIndex, int packetIndex) =>
+                new Memory<byte>(new byte[1]);
 
             public void AddPage() { }
             public void SetEndOfStream() { }
@@ -167,10 +167,8 @@ namespace NVorbis.Tests
                 return false;
             }
 
-            public Memory<byte>[] GetPagePackets(int pageIndex) =>
-                pageIndex == 0
-                    ? new[] { new Memory<byte>(new byte[1]), new Memory<byte>(new byte[1]) }
-                    : new[] { new Memory<byte>(new byte[1]) };
+            public Memory<byte> GetPagePacket(int pageIndex, int packetIndex) =>
+                new Memory<byte>(new byte[1]);
 
             public void AddPage() { }
             public void SetEndOfStream() { }

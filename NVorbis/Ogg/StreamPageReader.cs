@@ -22,8 +22,6 @@ namespace NVorbis.Ogg
         private int _lastPageOverhead;
         private int _lastPageFirstPacketLength;
 
-        private Memory<byte>[] _cachedPagePackets;
-
         public Contracts.IPacketProvider PacketProvider { get; private set; }
 
         public StreamPageReader(IPageData pageReader, int streamSerial)
@@ -105,13 +103,11 @@ namespace NVorbis.Ogg
             }
         }
 
-        public Memory<byte>[] GetPagePackets(int pageIndex)
+        public Memory<byte> GetPagePacket(int pageIndex, int packetIndex)
         {
-            if (_cachedPagePackets != null && _lastPageIndex == pageIndex)
-            {
-                return _cachedPagePackets;
-            }
-
+            // No packet cache here: the page reader reuses one page buffer, so a cached slice would go stale
+            // as soon as any other page is read. The page reader itself short-circuits re-reading the page it
+            // is still positioned on, so asking for two packets of the same page reads that page's body once.
             var pageOffset = _pageOffsets[pageIndex];
             if (pageOffset < 0)
             {
@@ -122,12 +118,7 @@ namespace NVorbis.Ogg
             try
             {
                 _reader.ReadPageAt(pageOffset);
-                var packets = _reader.GetPackets();
-                if (pageIndex == _lastPageIndex)
-                {
-                    _cachedPagePackets = packets;
-                }
-                return packets;
+                return _reader.GetPacket(packetIndex);
             }
             finally
             {
@@ -413,12 +404,11 @@ namespace NVorbis.Ogg
             _lastPageFirstPacketLength = _reader.FirstPacketLength;
             _lastPageIndex = pageIndex;
             // Don't materialize packets here.  ReadPageAt deliberately reads only the page header
-            // (see PageReader.ReadPageAt) so seek walks stay cheap; calling GetPackets() now would
+            // (see PageReader.ReadPageAt) so seek walks stay cheap; calling GetPacket() now would
             // force a full page-body read on every page GetPage touches, including the metadata-only
             // pages NormalizePacketIndex walks during a seek, which never consume packets.
-            // GetPagePackets materializes lazily on demand (and ReadPageAt short-circuits when the
+            // GetPagePacket materializes lazily on demand (and ReadPageAt short-circuits when the
             // reader is still positioned on the page, so no body is read twice in the decode path).
-            _cachedPagePackets = null;
         }
 
         public void SetEndOfStream()

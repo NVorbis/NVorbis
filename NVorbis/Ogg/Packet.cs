@@ -1,72 +1,101 @@
 using NVorbis.Contracts;
 using NVorbis.Contracts.Ogg;
 using System;
+using System.Collections.Generic;
 
 namespace NVorbis.Ogg
 {
     internal class Packet : DataPacket
     {
-        // _firstPart stores the 24:8 packed (pageIndex:packetIndex) of the first page.
-        // _extraParts stores packed pageIndex values for any continuation pages (null for
-        // the common single-page case, avoiding the List<int> + backing-array allocation).
-        // The 24-bit page field is a deliberate tradeoff: good to ~1016 GiB of Ogg (~300 days at
-        // 160kbps). Files beyond that ceiling would need this scheme revisited; not future-proofed past it.
-        private readonly int _firstPart;
-        private readonly int[] _extraParts;
-        private readonly int _partCount;
-        private readonly int _totalBits;
+        // Instances are owned and reused by PacketProvider (see PacketProvider.CreatePacket): a packet handed out
+        // by the provider is valid until the provider creates its next packet.
+
+        // The packet's parts, in packed 24:8 (pageIndex:packetIndex) form, first part first. The 24-bit page
+        // field is a deliberate tradeoff: good to ~1016 GiB of Ogg (~300 days at 160kbps). Files beyond that
+        // ceiling would need this scheme revisited; not future-proofed past it.
+        // A List, not an int[], because the instance is reused: Clear() keeps the capacity, so a stream whose
+        // packets span pages stops allocating once the widest packet has been seen.
+        private readonly List<int> _dataParts = new List<int>(8);
         private readonly IPacketReader _packetReader;
+        private int _totalBits;
         Memory<byte> _data;
+        bool _dataLoaded;
         int _dataIndex;
         int _dataOfs;
 
-        internal Packet(int firstPart, IPacketReader packetReader, Memory<byte> initialData)
+        internal Packet(IPacketReader packetReader)
         {
-            _firstPart = firstPart;
-            _partCount = 1;
-            _totalBits = initialData.Length * 8;
             _packetReader = packetReader;
-            _data = initialData;
         }
 
-        // continuationDataBytes: total byte length of the packet's portions on the continuation pages
-        // (extraParts). Passed in because those page bodies aren't materialized at construction, so
-        // TotalBits can't be summed from _data alone — the earlier (_dataCount + _data.Length) form
-        // underreported until every part had been read.
-        internal Packet(int firstPart, int[] extraParts, int continuationDataBytes, IPacketReader packetReader, Memory<byte> initialData)
+        /// <summary>
+        /// Prepares the reused instance for a new packet: clears the read state, the part list and the granule
+        /// /end-of-stream/overhead state the provider sets afterwards. The caller adds the first part to
+        /// <see cref="DataParts"/> (and any continuation pages after it), then reports the byte count with
+        /// <see cref="SetDataByteCount"/>.
+        /// </summary>
+        internal void Init(bool isResync)
         {
-            _firstPart = firstPart;
-            _extraParts = extraParts;
-            _partCount = 1 + extraParts.Length;
-            _totalBits = (initialData.Length + continuationDataBytes) * 8;
-            _packetReader = packetReader;
-            _data = initialData;
+            ClearPacketState();
+            _dataParts.Clear();
+            _totalBits = 0;
+            _data = Memory<byte>.Empty;
+            _dataLoaded = false;
+            _dataIndex = 0;
+            _dataOfs = 0;
+            IsResync = isResync;
         }
 
-        private int GetPart(int index) => index == 0 ? _firstPart : _extraParts[index - 1];
+        /// <summary>
+        /// Sets the packet's total byte count, counted from the segment tables of the pages it spans.
+        /// </summary>
+        internal void SetDataByteCount(int dataBytes) => _totalBits = dataBytes * 8;
+
+        internal List<int> DataParts => _dataParts;
+
+        // A part's bytes are fetched when the packet is about to be read from it, not when the packet is created:
+        // the page reader reuses one page buffer, so bytes captured at creation time are stale as soon as another
+        // page is read -- and creating a packet reads pages (a continued packet walks its continuation pages).
+        private void EnsureData()
+        {
+            if (!_dataLoaded)
+            {
+                _dataLoaded = true;
+                if (_dataIndex < _dataParts.Count)
+                {
+                    _data = _packetReader.GetPacketData(_dataParts[_dataIndex]);
+                }
+            }
+        }
 
         protected override int TotalBits => _totalBits;
 
+        // A part can be empty: a packet that ends exactly on a page boundary (255 * n bytes) has a zero-length
+        // tail on the continuation page (see PageReader.ParsePageHeader, finding 21). So walking to the next
+        // part cannot assume the slice it lands on has bytes; the loop skips the ones that have none.
         protected override int ReadNextByte()
         {
-            if (_dataIndex == _partCount) return -1;
-
-            var b = _data.Span[_dataOfs];
-
-            if (++_dataOfs == _data.Length)
+            while (_dataIndex < _dataParts.Count)
             {
-                _dataOfs = 0;
-                if (++_dataIndex < _partCount)
+                EnsureData();
+
+                if (_dataOfs < _data.Length)
                 {
-                    _data = _packetReader.GetPacketData(GetPart(_dataIndex));
+                    var b = _data.Span[_dataOfs];
+                    if (++_dataOfs == _data.Length)
+                    {
+                        _dataOfs = 0;
+                        ++_dataIndex;
+                        _dataLoaded = false;
+                    }
+                    return b;
                 }
-                else
-                {
-                    _data = Memory<byte>.Empty;
-                }
+
+                ++_dataIndex;
+                _dataLoaded = false;
             }
 
-            return b;
+            return -1;
         }
 
         // Bulk equivalent of ReadNextByte for the bit-reader refill: copies whole runs with a single
@@ -76,14 +105,15 @@ namespace NVorbis.Ogg
         protected override int FetchBytes(Span<byte> destination)
         {
             int written = 0;
-            while (written < destination.Length && _dataIndex < _partCount)
+            while (written < destination.Length && _dataIndex < _dataParts.Count)
             {
-                var span = _data.Span;
-                int available = span.Length - _dataOfs;
+                EnsureData();
+
+                int available = _data.Length - _dataOfs;
                 if (available > 0)
                 {
                     int n = Math.Min(available, destination.Length - written);
-                    span.Slice(_dataOfs, n).CopyTo(destination.Slice(written));
+                    _data.Span.Slice(_dataOfs, n).CopyTo(destination.Slice(written));
                     _dataOfs += n;
                     written += n;
                 }
@@ -91,14 +121,8 @@ namespace NVorbis.Ogg
                 if (_dataOfs == _data.Length)
                 {
                     _dataOfs = 0;
-                    if (++_dataIndex < _partCount)
-                    {
-                        _data = _packetReader.GetPacketData(GetPart(_dataIndex));
-                    }
-                    else
-                    {
-                        _data = Memory<byte>.Empty;
-                    }
+                    ++_dataIndex;
+                    _dataLoaded = false;
                 }
             }
             return written;
@@ -108,10 +132,8 @@ namespace NVorbis.Ogg
         {
             _dataIndex = 0;
             _dataOfs = 0;
-            if (_partCount > 0)
-            {
-                _data = _packetReader.GetPacketData(_firstPart);
-            }
+            // Re-fetched on the next read: the shared page buffer may have moved on to another page since.
+            _dataLoaded = false;
 
             base.Reset();
         }

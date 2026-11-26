@@ -31,12 +31,32 @@ namespace NVorbis.Ogg
         // CRC is the only correctness gate that a page "found" by scanning for the "OggS" pattern is real
         // (the pattern can occur by chance in arbitrary bytes). Every candidate is verified before AddPage;
         // there is deliberately no API to disable this, not even for a "trusted" input.
-        private bool VerifyPage(byte[] headerBuf, int index, int cnt, out byte[] pageBuf, out int bytesRead)
+        /// <summary>
+        /// The largest possible Ogg page: a 27-byte header, 255 segment-table entries, and 255 segments of 255 bytes.
+        /// </summary>
+        internal const int MaxPageSize = 27 + 255 + 255 * 255;
+
+        /// <summary>
+        /// Returns the buffer <see cref="ReadNextPage"/> reads a page of <paramref name="pageLength"/> bytes into.
+        /// The default hands out a new, exactly sized array. An inheritor whose pages are consumed before the next
+        /// page is read may return one reused buffer (at least <paramref name="pageLength"/> bytes long) instead,
+        /// which is what keeps a page read allocation-free; its previous contents are overwritten.
+        /// </summary>
+        virtual protected byte[] GetPageBuffer(int pageLength) => new byte[pageLength];
+
+        /// <summary>
+        /// Whether <see cref="GetPageBuffer(int)"/> returns a reused buffer, so the paths that must keep a page's
+        /// bytes past this call (the CRC-failure resync queue) take a copy.
+        /// </summary>
+        virtual protected bool ReusesPageBuffer => false;
+
+        private bool VerifyPage(byte[] headerBuf, int index, int cnt, out byte[] pageBuf, out int pageLength, out int bytesRead)
         {
             var segCnt = headerBuf[index + 26];
             if (cnt - index < 27 + segCnt)
             {
                 pageBuf = null;
+                pageLength = 0;
                 bytesRead = 0;
                 return false;
             }
@@ -48,11 +68,12 @@ namespace NVorbis.Ogg
                 dataLen += headerBuf[index + i + 27];
             }
 
-            pageBuf = new byte[dataLen + segCnt + 27];
+            pageLength = dataLen + segCnt + 27;
+            pageBuf = GetPageBuffer(pageLength);
             Buffer.BlockCopy(headerBuf, index, pageBuf, 0, segCnt + 27);
             bytesRead = EnsureRead(pageBuf, segCnt + 27, dataLen);
             if (bytesRead != dataLen) return false;
-            dataLen = pageBuf.Length;
+            dataLen = pageLength;
 
             _crc.Reset();
             for (i = 0; i < 22; i++)
@@ -70,14 +91,18 @@ namespace NVorbis.Ogg
             return _crc.Test(BitConverter.ToUInt32(pageBuf, 22));
         }
 
-        private bool AddPage(byte[] pageBuf, bool isResync)
+        private bool AddPage(byte[] pageBuf, int pageLength, bool isResync)
         {
             var streamSerial = BitConverter.ToInt32(pageBuf, 14);
             if (!_ignoredSerials.Contains(streamSerial))
             {
-                if (AddPage(streamSerial, pageBuf, isResync))
+                // Read the segment count BEFORE AddPage: a new-stream callback runs the decoder, which reads
+                // further pages, and an inheritor with a reused page buffer will have overwritten this page's
+                // bytes by the time we get back here.
+                var segCnt = pageBuf[26];
+                if (AddPage(streamSerial, pageBuf, pageLength, isResync))
                 {
-                    ContainerBits += 8 * (27 + pageBuf[26]);
+                    ContainerBits += 8 * (27 + segCnt);
                     return true;
                 }
                 _ignoredSerials.Add(streamSerial);
@@ -215,7 +240,7 @@ namespace NVorbis.Ogg
 
         virtual protected void SaveNextPageSearch() { }
 
-        abstract protected bool AddPage(int streamSerial, byte[] pageBuf, bool isResync);
+        abstract protected bool AddPage(int streamSerial, byte[] pageBuf, int pageLength, bool isResync);
 
         abstract protected void SetEndOfStreams();
 
@@ -242,7 +267,7 @@ namespace NVorbis.Ogg
                 {
                     if (VerifyHeader(_headerBuf, i, ref cnt, true))
                     {
-                        if (VerifyPage(_headerBuf, i, cnt, out var pageBuf, out var bytesRead))
+                        if (VerifyPage(_headerBuf, i, cnt, out var pageBuf, out var pageLength, out var bytesRead))
                         {
                             // one way or the other, we have to clear out the page's bytes from the queue (if queued)
                             ClearEnqueuedData(bytesRead);
@@ -251,7 +276,7 @@ namespace NVorbis.Ogg
                             SaveNextPageSearch();
 
                             // pass it to our inheritor
-                            if (AddPage(pageBuf, isResync))
+                            if (AddPage(pageBuf, pageLength, isResync))
                             {
                                 return true;
                             }
@@ -259,7 +284,7 @@ namespace NVorbis.Ogg
                             // otherwise, the whole page is useless...
 
                             // save off that we've burned that many bits
-                            WasteBits += pageBuf.Length * 8;
+                            WasteBits += pageLength * 8;
 
                             // set up to load the next page, then loop
                             ofs = 0;
@@ -270,6 +295,14 @@ namespace NVorbis.Ogg
                         {
                             // Read-ahead bytes of a CRC-failed page are queued, not discarded, so a later
                             // scan can consume them without re-reading the stream (impossible on non-seekable).
+                            // The queue holds the array, so a page from a reused buffer must be copied here:
+                            // the next page read would overwrite the bytes under the queued reference.
+                            if (ReusesPageBuffer)
+                            {
+                                var copy = new byte[bytesRead];
+                                Buffer.BlockCopy(pageBuf, pageLength - bytesRead, copy, 0, bytesRead);
+                                pageBuf = copy;
+                            }
                             EnqueueData(pageBuf, bytesRead);
                         }
                     }

@@ -162,6 +162,21 @@ namespace NVorbis
         }
 
         /// <summary>
+        /// Clears all per-packet state (read position, flags, granule position and overhead) so an instance can be
+        /// reused for another packet. Exposed to the container's packet pool; see NVorbis.Ogg.Packet.
+        /// </summary>
+        private protected void ClearPacketState()
+        {
+            _bitBucket = 0;
+            _bitCount = 0;
+            _overflowBits = 0;
+            _readBits = 0;
+            _packetFlags = 0;
+            GranulePosition = null;
+            ContainerOverheadBits = 0;
+        }
+
+        /// <summary>
         /// Resets the read buffers to the beginning of the packet.
         /// </summary>
         virtual public void Reset()

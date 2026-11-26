@@ -84,7 +84,10 @@ namespace NVorbis.Tests
                 return true;
             }
 
-            public Memory<byte>[] GetPackets() => Current.Packets;
+            // The real page reader hands out one packet of the page it is positioned on; a packet index past
+            // the page's packet count is Memory<byte>.Empty, exactly as IPageData.GetPacket documents.
+            public Memory<byte> GetPacket(int packetIndex) =>
+                packetIndex < Current.Packets.Length ? Current.Packets[packetIndex] : Memory<byte>.Empty;
             public void Dispose() { }
         }
 
@@ -135,7 +138,7 @@ namespace NVorbis.Tests
         // ── Resync (negative stored offset) handling ────────────────────────────
 
         [Fact]
-        public void GetPagePackets_ResyncPage_NegatesOffsetBeforeReadingFromDisk()
+        public void GetPagePacket_ResyncPage_NegatesOffsetBeforeReadingFromDisk()
         {
             var (spr, fake) = Make();
 
@@ -147,10 +150,10 @@ namespace NVorbis.Tests
             fake.SetCurrent(resyncPage);
             spr.AddPage();
 
-            var packets = spr.GetPagePackets(1);
+            var packet = spr.GetPagePacket(1, 0);
 
             Assert.Equal(20, Assert.Single(fake.ReadPageAtLog)); // negated back to positive before the disk read
-            Assert.Equal(0xAB, packets[0].Span[0]);
+            Assert.Equal(0xAB, packet.Span[0]);
         }
 
         [Fact]

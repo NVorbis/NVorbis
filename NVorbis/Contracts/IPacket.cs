@@ -3,6 +3,12 @@
     /// <summary>
     /// Describes a packet of data from a data stream.
     /// </summary>
+    /// <remarks>
+    /// A packet from the Ogg container is a view of the container's page buffer, and containers hand out pooled
+    /// instances: read a packet before the stream moves on (the provider's next packet, or a page read for another
+    /// logical stream of the same container), and call <see cref="Done"/> when finished with it. Nothing in this
+    /// library keeps a packet's bytes alive past that point.
+    /// </remarks>
     public interface IPacket
     {
         /// <summary>
