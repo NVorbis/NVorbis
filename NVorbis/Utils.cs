@@ -34,10 +34,10 @@ namespace NVorbis
         {
             // The lower test is negated so NaN takes it: both NaN > -t and NaN < -t are false, so the
             // straightforward pair of comparisons let NaN through, and a caller that trusts the documented
-            // [-1, 1] output range (a device write, an Int16 conversion) got NaN. NaN is reachable from a
-            // header: the codebook lookup table's 11-bit biased exponent reaches 2^1259, past float range.
+            // [-1, 1] output range (a device write, an Int16 conversion) got NaN, which a corrupt stream can
+            // still produce by driving the decode math to infinity. >=, so -ClipThreshold itself is not clipped.
             // Same number of comparisons, no allocation (this is per-sample on the render path).
-            if (!(value > -ClipThreshold))
+            if (!(value >= -ClipThreshold))
             {
                 clipped = true;
                 return -ClipThreshold;

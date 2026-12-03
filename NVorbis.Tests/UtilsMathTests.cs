@@ -73,12 +73,13 @@ namespace NVorbis.Tests
             Assert.True(clipped);
         }
 
-        [Fact]
-        public void ClipValue_ExactlyAtThreshold_DoesNotClip()
+        [Theory]
+        [InlineData(Threshold)]
+        [InlineData(-Threshold)]   // used to be flagged as clipped though the value came back unchanged
+        public void ClipValue_ExactlyAtThreshold_DoesNotClip(float value)
         {
-            // comparison is strictly greater-than, so the threshold itself passes through
             var clipped = false;
-            Assert.Equal(Threshold, Utils.ClipValue(Threshold, ref clipped));
+            Assert.Equal(value, Utils.ClipValue(value, ref clipped));
             Assert.False(clipped);
         }
 
