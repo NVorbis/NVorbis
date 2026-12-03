@@ -7,7 +7,7 @@ namespace NVorbis.Ogg
 {
     abstract class PageReaderBase : IPageReader
     {
-        private readonly ICrc _crc = new Crc();
+        private readonly Crc _crc = new Crc();
         private readonly HashSet<int> _ignoredSerials = new HashSet<int>();
         private readonly byte[] _headerBuf = new byte[305]; // 27 - 4 + 27 + 255 (found sync at end of first buffer, and found page has full segment count)
         private byte[] _overflowBuf;
@@ -28,12 +28,29 @@ namespace NVorbis.Ogg
 
         public long WasteBits { get; private set; }
 
-        private bool VerifyPage(byte[] headerBuf, int index, int cnt, out byte[] pageBuf, out int bytesRead)
+        // CRC is the only correctness gate that a page "found" by scanning for the "OggS" pattern is real
+        // (the pattern can occur by chance in arbitrary bytes). Every candidate is verified before AddPage;
+        // there is deliberately no API to disable this, not even for a "trusted" input.
+        /// <summary>
+        /// The largest possible Ogg page: a 27-byte header, 255 segment-table entries, and 255 segments of 255 bytes.
+        /// </summary>
+        internal const int MaxPageSize = 27 + 255 + 255 * 255;
+
+        /// <summary>
+        /// Returns the buffer <see cref="ReadNextPage"/> reads a page of <paramref name="pageLength"/> bytes into.
+        /// The default hands out a new, exactly sized array. An inheritor whose pages are consumed before the next
+        /// page is read may return one reused buffer (at least <paramref name="pageLength"/> bytes long) instead,
+        /// which is what keeps a page read allocation-free; its previous contents are overwritten.
+        /// </summary>
+        virtual protected byte[] GetPageBuffer(int pageLength) => new byte[pageLength];
+
+        private bool VerifyPage(byte[] headerBuf, int index, int cnt, out byte[] pageBuf, out int pageLength, out int bytesRead)
         {
             var segCnt = headerBuf[index + 26];
             if (cnt - index < 27 + segCnt)
             {
                 pageBuf = null;
+                pageLength = 0;
                 bytesRead = 0;
                 return false;
             }
@@ -45,11 +62,13 @@ namespace NVorbis.Ogg
                 dataLen += headerBuf[index + i + 27];
             }
 
-            pageBuf = new byte[dataLen + segCnt + 27];
+            pageLength = dataLen + segCnt + 27;
+            pageBuf = GetPageBuffer(pageLength);
             Buffer.BlockCopy(headerBuf, index, pageBuf, 0, segCnt + 27);
-            bytesRead = EnsureRead(pageBuf, segCnt + 27, dataLen);
+            // queue first: bytes left over from a failed candidate come before the stream's
+            bytesRead = ReadQueueFirst(pageBuf, segCnt + 27, dataLen);
             if (bytesRead != dataLen) return false;
-            dataLen = pageBuf.Length;
+            dataLen = pageLength;
 
             _crc.Reset();
             for (i = 0; i < 22; i++)
@@ -67,14 +86,18 @@ namespace NVorbis.Ogg
             return _crc.Test(BitConverter.ToUInt32(pageBuf, 22));
         }
 
-        private bool AddPage(byte[] pageBuf, bool isResync)
+        private bool AddPage(byte[] pageBuf, int pageLength, bool isResync)
         {
             var streamSerial = BitConverter.ToInt32(pageBuf, 14);
             if (!_ignoredSerials.Contains(streamSerial))
             {
-                if (AddPage(streamSerial, pageBuf, isResync))
+                // Read the segment count BEFORE AddPage: a new-stream callback runs the decoder, which reads
+                // further pages, and an inheritor with a reused page buffer will have overwritten this page's
+                // bytes by the time we get back here.
+                var segCnt = pageBuf[26];
+                if (AddPage(streamSerial, pageBuf, pageLength, isResync))
                 {
-                    ContainerBits += 8 * (27 + pageBuf[26]);
+                    ContainerBits += 8 * (27 + segCnt);
                     return true;
                 }
                 _ignoredSerials.Add(streamSerial);
@@ -82,32 +105,29 @@ namespace NVorbis.Ogg
             return false;
         }
 
-        private void EnqueueData(byte[] buf, int count)
+        // Puts buf[index, index + count) back at the FRONT of the queue: those bytes were taken (from the queue,
+        // then the stream) after the ones still queued were, so they come first. Always a copy: the caller's
+        // buffer may be the reused page buffer.
+        private void PushBack(byte[] buf, int index, int count)
         {
-            if (_overflowBuf != null)
+            var queued = QueuedBytes;
+            var newBuf = new byte[count + queued];
+            Buffer.BlockCopy(buf, index, newBuf, 0, count);
+            if (queued > 0)
             {
-                var newBuf = new byte[_overflowBuf.Length - _overflowBufIndex + count];
-                Buffer.BlockCopy(_overflowBuf, _overflowBufIndex, newBuf, 0, newBuf.Length - count);
-                var index = buf.Length - count;
-                Buffer.BlockCopy(buf, index, newBuf, newBuf.Length - count, count);
-                _overflowBufIndex = 0;
+                Buffer.BlockCopy(_overflowBuf, _overflowBufIndex, newBuf, count, queued);
             }
-            else
-            {
-                _overflowBuf = buf;
-                _overflowBufIndex = buf.Length - count;
-            }
+            _overflowBuf = newBuf;
+            _overflowBufIndex = 0;
         }
 
-        private void ClearEnqueuedData(int count)
-        {
-            if (_overflowBuf != null && (_overflowBufIndex += count) >= _overflowBuf.Length)
-            {
-                _overflowBuf = null;
-            }
-        }
+        /// <summary>Bytes read from the stream but not yet consumed: the stream position is this far ahead.</summary>
+        protected int QueuedBytes => _overflowBuf == null ? 0 : _overflowBuf.Length - _overflowBufIndex;
 
-        private int FillHeader(byte[] buf, int index, int count, int maxTries = 10)
+        /// <summary>Drops the queued bytes; for an inheritor that is about to seek and re-read from there.</summary>
+        protected void ClearQueue() => _overflowBuf = null;
+
+        private int ReadQueueFirst(byte[] buf, int index, int count, int maxTries = 10)
         {
             var copyCount = 0;
             if (_overflowBuf != null)
@@ -132,30 +152,20 @@ namespace NVorbis.Ogg
         {
             if (buffer[index] == 0x4f && buffer[index + 1] == 0x67 && buffer[index + 2] == 0x67 && buffer[index + 3] == 0x53)
             {
-                if (cnt < 27)
+                // the 27-byte header, then the segment table, counted from the sync point; new bytes go at cnt
+                if (cnt - index < 27)
                 {
-                    if (isFromReadNextPage)
-                    {
-                        cnt += FillHeader(buffer, 27 - cnt + index, 27 - cnt);
-                    }
-                    else
-                    {
-                        cnt += EnsureRead(buffer, 27 - cnt + index, 27 - cnt);
-                    }
+                    cnt += Read(buffer, cnt, index + 27 - cnt, isFromReadNextPage);
                 }
 
-                if (cnt >= 27)
+                if (cnt - index >= 27)
                 {
-                    var segCnt = buffer[index + 26];
-                    if (isFromReadNextPage)
+                    var end = index + 27 + buffer[index + 26];
+                    if (cnt < end)
                     {
-                        cnt += FillHeader(buffer, index + 27, segCnt);
+                        cnt += Read(buffer, cnt, end - cnt, isFromReadNextPage);
                     }
-                    else
-                    {
-                        cnt += EnsureRead(buffer, index + 27, segCnt);
-                    }
-                    if (cnt >= index + 27 + segCnt)
+                    if (cnt >= end)
                     {
                         return true;
                     }
@@ -163,6 +173,9 @@ namespace NVorbis.Ogg
             }
             return false;
         }
+
+        private int Read(byte[] buf, int index, int count, bool queueFirst) =>
+            queueFirst ? ReadQueueFirst(buf, index, count) : EnsureRead(buf, index, count);
 
         // Network streams don't always return the requested size immediately, so this
         // method is used to ensure we fill the buffer if it is possible.
@@ -212,7 +225,7 @@ namespace NVorbis.Ogg
 
         virtual protected void SaveNextPageSearch() { }
 
-        abstract protected bool AddPage(int streamSerial, byte[] pageBuf, bool isResync);
+        abstract protected bool AddPage(int streamSerial, byte[] pageBuf, int pageLength, bool isResync);
 
         abstract protected void SetEndOfStreams();
 
@@ -232,23 +245,39 @@ namespace NVorbis.Ogg
             var ofs = 0;
             int cnt;
             PrepareStreamForNextPage();
-            while ((cnt = FillHeader(_headerBuf, ofs, 27 - ofs)) > 0)
+            while ((cnt = ReadQueueFirst(_headerBuf, ofs, 27 - ofs)) > 0)
             {
                 cnt += ofs;
-                for (var i = 0; i < cnt - 4; i++)
+                for (var i = 0; i < cnt - 3; i++)   // a sync starting at cnt - 4 still fits; the carry keeps the last 3 bytes
                 {
+                    // Move a capture pattern to the front before reading the rest of its header, so the header
+                    // and a full segment table (27 + 255) always fit the buffer. The bytes before it were
+                    // already counted as waste, one per pass of this loop.
+                    if (i > 0 && _headerBuf[i] == 0x4f && _headerBuf[i + 1] == 0x67 && _headerBuf[i + 2] == 0x67 && _headerBuf[i + 3] == 0x53)
+                    {
+                        cnt -= i;
+                        Buffer.BlockCopy(_headerBuf, i, _headerBuf, 0, cnt);
+                        i = 0;
+                    }
+
                     if (VerifyHeader(_headerBuf, i, ref cnt, true))
                     {
-                        if (VerifyPage(_headerBuf, i, cnt, out var pageBuf, out var bytesRead))
+                        // bytes past the segment table (left from an earlier candidate) are the start of the
+                        // body: queue them so VerifyPage reads them first
+                        var headerEnd = i + 27 + _headerBuf[i + 26];
+                        if (cnt > headerEnd)
                         {
-                            // one way or the other, we have to clear out the page's bytes from the queue (if queued)
-                            ClearEnqueuedData(bytesRead);
+                            PushBack(_headerBuf, headerEnd, cnt - headerEnd);
+                            cnt = headerEnd;
+                        }
 
+                        if (VerifyPage(_headerBuf, i, cnt, out var pageBuf, out var pageLength, out var bytesRead))
+                        {
                             // also, we need to let our inheritors have a chance to save state for next time
                             SaveNextPageSearch();
 
                             // pass it to our inheritor
-                            if (AddPage(pageBuf, isResync))
+                            if (AddPage(pageBuf, pageLength, isResync))
                             {
                                 return true;
                             }
@@ -256,7 +285,7 @@ namespace NVorbis.Ogg
                             // otherwise, the whole page is useless...
 
                             // save off that we've burned that many bits
-                            WasteBits += pageBuf.Length * 8;
+                            WasteBits += pageLength * 8;
 
                             // set up to load the next page, then loop
                             ofs = 0;
@@ -265,13 +294,18 @@ namespace NVorbis.Ogg
                         }
                         else if (pageBuf != null)
                         {
-                            EnqueueData(pageBuf, bytesRead);
+                            // The body bytes of a page that failed go back on the queue, not away, so the scan
+                            // can find a real page inside them without re-reading the stream (impossible on a
+                            // non-seekable one). The scan goes on from the next header byte, then the queue.
+                            PushBack(pageBuf, 27 + pageBuf[26], bytesRead);
                         }
                     }
                     WasteBits += 8;
                     isResync = true;
                 }
 
+                // Carry the last 3 bytes to the front before refilling: an "OggS" capture pattern can
+                // straddle the boundary between two reads, so dropping the tail would miss it.
                 if (cnt >= 3)
                 {
                     _headerBuf[0] = _headerBuf[cnt - 3];

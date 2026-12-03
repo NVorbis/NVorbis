@@ -147,8 +147,14 @@ namespace NVorbis.Tests
         [Fact]
         public void TagData_DuplicateKey_GetTagSingleConcatenate_JoinsWithNewline()
         {
+            // "\n", never Environment.NewLine: the same file bytes must produce the same string on Windows,
+            // Linux, Mono and Unity, and \n is what the reference tool vorbiscomment writes between values
+            // (AUDIT finding 19). Asserting the literal, not a computed newline, so the test fails on Windows
+            // if the code regresses to Environment.NewLine.
             var tags = new TagData("vendor", new[] { "GENRE=Rock", "GENRE=Jazz" });
-            Assert.Equal("Rock" + Environment.NewLine + "Jazz", tags.GetTagSingle("GENRE", concatenate: true));
+            var joined = tags.GetTagSingle("GENRE", concatenate: true);
+            Assert.Equal("Rock\nJazz", joined);
+            Assert.DoesNotContain("\r", joined);
         }
 
         [Fact]
@@ -157,6 +163,23 @@ namespace NVorbis.Tests
             // "PERFORMER[vocals]=Alice" -> key "PERFORMER", value "VOCALS: Alice"
             var tags = new TagData("vendor", new[] { "PERFORMER[vocals]=Alice" });
             Assert.Equal("VOCALS: Alice", tags.GetTagSingle("PERFORMER"));
+        }
+
+        // Fixed defect: Split('=') split on EVERY '=', truncating any value that itself
+        // contained '=' (e.g. base64 padding) at the first one. Now splits on the first '=' only.
+        [Fact]
+        public void TagData_ValueContainingEquals_KeepsFullValue()
+        {
+            var tags = new TagData("vendor", new[] { "KEY=a=b=c" });
+            Assert.Equal("a=b=c", tags.GetTagSingle("KEY"));
+        }
+
+        [Fact]
+        public void TagData_ValueEndingWithEquals_KeepsTrailingEquals()
+        {
+            // base64-style padding
+            var tags = new TagData("vendor", new[] { "COVER=aGVsbG8=" });
+            Assert.Equal("aGVsbG8=", tags.GetTagSingle("COVER"));
         }
 
         // Fixed defect: a key containing '[' with no closing ']' used to compute a negative

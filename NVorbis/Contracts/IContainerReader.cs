@@ -13,6 +13,10 @@ namespace NVorbis.Contracts
     /// <summary>
     /// Provides an interface for a Vorbis logical stream container.
     /// </summary>
+    /// <remarks>
+    /// The logical streams of one container share its page reads and its page buffer, so drive them from one
+    /// thread (see the thread-safety remarks on <see cref="IPacketProvider"/>).
+    /// </remarks>
     public interface IContainerReader : IDisposable
     {
         /// <summary>

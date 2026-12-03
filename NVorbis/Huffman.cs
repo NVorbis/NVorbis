@@ -6,6 +6,8 @@ namespace NVorbis
 {
     class Huffman : IHuffman, IComparer<HuffmanListNode>
     {
+        // Codes up to MAX_TABLE_BITS go in the direct-indexed prefix table; longer ones spill to the
+        // linear overflow list. UNUSED_LENGTH is a sentinel that sorts unused (0-length) entries to the end.
         const int MAX_TABLE_BITS = 10;
         const int UNUSED_LENGTH = 99999;
 
@@ -25,7 +27,10 @@ namespace NVorbis
                     Value = values[i],
                     Length = lengthList[i] <= 0 ? UNUSED_LENGTH : lengthList[i],
                     Bits = codeList[i],
-                    Mask = (1 << lengthList[i]) - 1,
+                    // 1 << 32 is 1 in C# (the shift count is taken mod 32), so the longest legal codeword
+                    // (32 bits, which lands here because MAX_TABLE_BITS is 10) would get mask 0 and match
+                    // every peek from the overflow list instead of matching its own 32 bits.
+                    Mask = lengthList[i] >= 32 ? -1 : (1 << lengthList[i]) - 1,
                 };
                 if (lengthList[i] > 0 && maxLen < lengthList[i])
                 {
@@ -52,6 +57,8 @@ namespace NVorbis
                 }
                 else
                 {
+                    // Replicate this short code into every table slot whose low itemBits match its pattern,
+                    // so a direct index by the peeked tableBits resolves it in one lookup.
                     var maxVal = 1 << (tableBits - itemBits);
                     var item = list[i];
                     for (int j = 0; j < maxVal; j++)

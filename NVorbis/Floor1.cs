@@ -1,6 +1,7 @@
 ﻿using NVorbis.Contracts;
 using System;
 using System.Collections.Generic;
+using System.IO;
 
 namespace NVorbis
 {
@@ -9,7 +10,11 @@ namespace NVorbis
     {
         class Data : IFloorData
         {
-            internal readonly int[] Posts = new int[64];
+            // 65 is the Vorbis I spec's cap on floor1 points (§7.2.2: "Vector [floor1_x_list] is limited
+            // to a maximum length of 65 elements"), matching libvorbis's VIF_POSIT = 63 plus the two
+            // endpoints; Floor1.Init rejects anything above it. Not an arbitrary size - exploiting it keeps
+            // this allocation-free by construction. Don't swap for a dynamic collection.
+            internal readonly int[] Posts = new int[65];
             internal int PostCount;
 
             public bool ExecuteChannel => (ForceEnergy || PostCount > 0) && !ForceNoEnergy;
@@ -24,11 +29,24 @@ namespace NVorbis
         ICodebook[][] _subclassBooks;
         int[][] _subclassBookIndex;
 
+        // One reusable Data per channel. Decode is single-threaded per decoder and Unpack is called at most
+        // once per channel per packet (channel index is unique within a packet), so a channel-indexed pool
+        // avoids the per-packet Data + int[65] Posts allocation. Reset on reuse (see Unpack).
+        Data[] _dataPool;
+
+        // Reused UnwrapPosts scratch (fixed 65-entry spec cap, see Data.Posts). Apply runs one channel at a
+        // time on a single decode thread, so a shared instance buffer replaces the per-packet-per-channel
+        // bool[65]/int[65].
+        readonly bool[] _stepFlags = new bool[65];
+        readonly int[] _finalY = new int[65];
+
         static readonly int[] _rangeLookup = { 256, 128, 86, 64 };
         static readonly int[] _yBitsLookup = { 8, 7, 7, 6 };
 
         public void Init(IPacket packet, int channels, int block0Size, int block1Size, ICodebook[] codebooks)
         {
+            _dataPool = new Data[channels];
+
             var maximum_class = -1;
             _partitionClass = new int[(int)packet.ReadBits(5)];
             for (int i = 0; i < _partitionClass.Length; i++)
@@ -53,6 +71,13 @@ namespace NVorbis
                 if (_classSubclasses[i] > 0)
                 {
                     _classMasterBookIndex[i] = (int)packet.ReadBits(8);
+                    // An 8-bit index against a codebook list that is typically ~1..16 long: Floor0/Mapping/
+                    // Mode's rule, i.e. a book that does not exist is a bad setup header, not an
+                    // IndexOutOfRangeException from the audio path.
+                    if (_classMasterBookIndex[i] >= codebooks.Length)
+                    {
+                        throw new InvalidDataException("Floor1 referenced a codebook that does not exist!");
+                    }
                     _classMasterbooks[i] = codebooks[_classMasterBookIndex[i]];
                 }
 
@@ -61,7 +86,14 @@ namespace NVorbis
                 for (int j = 0; j < _subclassBooks[i].Length; j++)
                 {
                     var bookNum = (int)packet.ReadBits(8) - 1;
-                    if (bookNum >= 0) _subclassBooks[i][j] = codebooks[bookNum];
+                    if (bookNum >= 0)
+                    {
+                        if (bookNum >= codebooks.Length)
+                        {
+                            throw new InvalidDataException("Floor1 referenced a codebook that does not exist!");
+                        }
+                        _subclassBooks[i][j] = codebooks[bookNum];
+                    }
                     _subclassBookIndex[i][j] = bookNum;
                 }
             }
@@ -88,6 +120,14 @@ namespace NVorbis
                 }
             }
             _xList = xList.ToArray();
+
+            // Spec cap: 65 points (§7.2.2), = libvorbis's VIF_POSIT (63) + the two endpoints. The header
+            // syntax alone can encode 31 partitions × 8 dimensions + 2 = 250, and Data.Posts/_stepFlags/
+            // _finalY are sized to the spec cap, so reject above it here rather than in UnwrapPosts.
+            if (_xList.Length > 65)
+            {
+                throw new InvalidDataException("Floor1 has too many points!");
+            }
 
             // precalc the low and high neighbors (and init the sort table)
             _lNeigh = new int[xList.Count];
@@ -134,7 +174,22 @@ namespace NVorbis
 
         public IFloorData Unpack(IPacket packet, int blockSize, int channel)
         {
-            var data = new Data();
+            // Reuse this channel's pooled Data. Reset the fields Mapping mutates during a packet
+            // (PostCount, ForceEnergy, ForceNoEnergy); Posts is overwritten by index up to PostCount.
+            var data = _dataPool[channel];
+            if (data == null)
+            {
+                data = _dataPool[channel] = new Data();
+            }
+            else
+            {
+                data.PostCount = 0;
+                data.ForceEnergy = false;
+                data.ForceNoEnergy = false;
+                // A null subclass book leaves its post slot unwritten below; a fresh Data zeroed it, so a
+                // reused one must too or the stale post from the previous packet leaks into the floor curve.
+                Array.Clear(data.Posts, 0, data.Posts.Length);
+            }
 
             // hoist ReadPosts to here since that's all we're doing...
             if (packet.ReadBit())
@@ -221,13 +276,16 @@ namespace NVorbis
             }
         }
 
+        // Returns the reused _stepFlags buffer (valid until the next call). Cleared up front so entries
+        // beyond PostCount stay false, matching the old fresh-bool[64] semantics.
         bool[] UnwrapPosts(Data data)
         {
-            var stepFlags = new bool[64];
+            var stepFlags = _stepFlags;
+            Array.Clear(stepFlags, 0, stepFlags.Length);
             stepFlags[0] = true;
             stepFlags[1] = true;
 
-            var finalY = new int[64];
+            var finalY = _finalY;
             finalY[0] = data.Posts[0];
             finalY[1] = data.Posts[1];
 
@@ -282,7 +340,27 @@ namespace NVorbis
 
             for (int i = 0; i < data.PostCount; i++)
             {
-                data.Posts[i] = finalY[i];
+                // Clamp to [0, _range - 1] in post units. Apply multiplies each post by _multiplier to index
+                // the 256-entry inverse-dB table, and posts come straight off the bitstream (a delta post
+                // is a codebook symbol, so unbounded); the widest pair is _range 86 × mult 3 = 258, and 85×3
+                // = 255 is the last table entry. Clamping here, in the loop that already copies the posts
+                // back, covers the endpoint posts, the delta path and the range/multiplier pairs in one
+                // place. libvorbis guards the same lookup by clamping the multiplied index to [0,255]
+                // (floor1_inverse2), i.e. AFTER multiplying. For 256×1 and 86×3 the two clamps land on the
+                // same entry (255 = 85×3); for 128×2 a saturated post lands on table[254] and for 64×4 on
+                // table[252], where libvorbis uses table[255]: 6% and 17% lower,
+                // and unreachable for anything an encoder emits: those two pairs read their posts with 7 and 6
+                // bits, so 127 and 63 are already the largest values.
+                var y = finalY[i];
+                if (y < 0)
+                {
+                    y = 0;
+                }
+                else if (y >= _range)
+                {
+                    y = _range - 1;
+                }
+                data.Posts[i] = finalY[i] = y;
             }
 
             return stepFlags;
@@ -298,6 +376,9 @@ namespace NVorbis
             return dy < 0 ? y0 - off : y0 + off;
         }
 
+        // Integer Bresenham line rendering (the spec's render_line), NOT float interpolation: this must
+        // match the spec bit-for-bit for decoder interop. Float interpolation would draw a different,
+        // spec-noncompliant curve. This is a correctness requirement, not a style/perf choice.
         void RenderLineMulti(int x0, int y0, int x1, int y1, float[] v)
         {
             var dy = y1 - y0;
@@ -327,6 +408,9 @@ namespace NVorbis
 
         #region dB inversion table
 
+        // Direct-index lookup converting dB-domain floor values to a linear multiplier, replacing a
+        // MathF.Pow/Exp call in the per-bin/per-channel/per-block inner loop - ~1KB static for no
+        // transcendental in one of the hottest paths in floor application.
         static readonly float[] inverse_dB_table = {
                                                         1.0649863e-07f, 1.1341951e-07f, 1.2079015e-07f, 1.2863978e-07f,
                                                         1.3699951e-07f, 1.4590251e-07f, 1.5538408e-07f, 1.6548181e-07f,

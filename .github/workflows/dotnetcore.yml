@@ -5,7 +5,14 @@ on:
 
 jobs:
   build:
-    runs-on: windows-latest
+    # MDCT/IMDCT correctness is verified against a naive double-precision spec IMDCT
+    # (platform-independent). Build + test on Linux as well so non-Windows contributors
+    # see the same results CI reports.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -16,6 +23,7 @@ jobs:
           dotnet-version: 10.x
       - name: Build with dotnet
         run: dotnet build --configuration Release
+      # On Windows the test project also targets net48, which runs the library's netstandard2.0 build.
       - name: Test with coverage
         run: dotnet test --configuration Release --no-build --collect:"XPlat Code Coverage" --results-directory ./coverage
       - name: Generate coverage report
@@ -31,6 +39,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: coverage-report
+          name: coverage-report-${{ matrix.os }}
           path: ./coverage/report
           if-no-files-found: error

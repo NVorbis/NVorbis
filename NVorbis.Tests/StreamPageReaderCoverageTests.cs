@@ -49,6 +49,7 @@ namespace NVorbis.Tests
             public bool? IsResync => Current.IsResync;
             public bool IsContinued => Current.IsContinued;
             public int PageOverhead => Current.PageOverhead;
+            public int FirstPacketLength => Current.Packets is { Length: > 0 } p ? p[0].Length : 0;
             public long ContainerBits => 0;
             public long WasteBits => 0;
 
@@ -83,7 +84,10 @@ namespace NVorbis.Tests
                 return true;
             }
 
-            public Memory<byte>[] GetPackets() => Current.Packets;
+            // The real page reader hands out one packet of the page it is positioned on; a packet index past
+            // the page's packet count is Memory<byte>.Empty, exactly as IPageData.GetPacket documents.
+            public Memory<byte> GetPacket(int packetIndex) =>
+                packetIndex < Current.Packets.Length ? Current.Packets[packetIndex] : Memory<byte>.Empty;
             public void Dispose() { }
         }
 
@@ -134,7 +138,7 @@ namespace NVorbis.Tests
         // ── Resync (negative stored offset) handling ────────────────────────────
 
         [Fact]
-        public void GetPagePackets_ResyncPage_NegatesOffsetBeforeReadingFromDisk()
+        public void GetPagePacket_ResyncPage_NegatesOffsetBeforeReadingFromDisk()
         {
             var (spr, fake) = Make();
 
@@ -146,10 +150,10 @@ namespace NVorbis.Tests
             fake.SetCurrent(resyncPage);
             spr.AddPage();
 
-            var packets = spr.GetPagePackets(1);
+            var packet = spr.GetPagePacket(1, 0);
 
             Assert.Equal(20, Assert.Single(fake.ReadPageAtLog)); // negated back to positive before the disk read
-            Assert.Equal(0xAB, packets[0].Span[0]);
+            Assert.Equal(0xAB, packet.Span[0]);
         }
 
         [Fact]
@@ -162,6 +166,8 @@ namespace NVorbis.Tests
 
             fake.SetCurrent(new Page { Offset = 20, SequenceNumber = 9, GranulePosition = 500 }); // resync
             spr.AddPage();
+            // granule 500 is the END of page 1, so its sample is on the next page
+            fake.Pending.Enqueue(new Page { Offset = 30, SequenceNumber = 10, GranulePosition = 900 });
 
             var result = spr.FindPage(500);
 
@@ -170,18 +176,32 @@ namespace NVorbis.Tests
         }
 
         // ── FindPage: exact granule match on last known page ────────────────────
+        //
+        // A page's granule is the END of its last packet, so the target sample is on the NEXT page: read it
+        // if there is one, else the target is the stream's end and FindPage reports "not found". It used to
+        // answer lastIndex + 1 without reading, an index with no page behind it when the stream had ended.
 
         [Fact]
-        public void FindPage_SameGranuleAsLastPage_ReturnsLastIndexPlusOne()
+        public void FindPage_SameGranuleAsLastPage_ReadsForwardToTheNextPage()
+        {
+            var (spr, fake) = Make();
+
+            fake.SetCurrent(new Page { Offset = 10, SequenceNumber = 1, GranulePosition = 1000 });
+            spr.AddPage();
+            fake.Pending.Enqueue(new Page { Offset = 20, SequenceNumber = 2, GranulePosition = 2000 });
+
+            Assert.Equal(1, spr.FindPage(1000));
+        }
+
+        [Fact]
+        public void FindPage_SameGranuleAsLastPage_NoNextPage_ThrowsArgumentOutOfRange()
         {
             var (spr, fake) = Make();
 
             fake.SetCurrent(new Page { Offset = 10, SequenceNumber = 1, GranulePosition = 1000 });
             spr.AddPage();
 
-            var result = spr.FindPage(1000);
-
-            Assert.Equal(1, result);
+            Assert.Throws<ArgumentOutOfRangeException>(() => spr.FindPage(1000));
         }
 
         // ── FindPage: no pages available at all ─────────────────────────────────

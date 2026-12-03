@@ -8,6 +8,10 @@ namespace NVorbis
 {
     class Codebook : ICodebook
     {
+        // Allocation-free stand-in for an identity value list (0..N-1): the indexer computes
+        // _start + index instead of materializing an int[]. Shared thread-static instance, so it
+        // is only valid under the single-threaded-per-decode contract; never retain one across calls.
+        //
         // FastRange is "borrowed" from GitHub: TechnologicalPizza/MonoGame.NVorbis
         class FastRange : IReadOnlyList<int>
         {
@@ -64,8 +68,20 @@ namespace NVorbis
 
             // get the counts
             Dimensions = (int)packet.ReadBits(16);
+            // Dimensions >= 1 is load-bearing outside this file: Residue1.WriteVectors' inner loop
+            // (j < Dimensions) would never advance i on a 0-dimension book, spinning forever.
             if (Dimensions < 1) throw new InvalidDataException("Codebook had invalid dimension count!");
             Entries = (int)packet.ReadBits(24);
+
+            // Bounds every allocation below before it happens. libvorbis's rule (codebook.c:
+            // ilog(dim) + ilog(entries) > 24): it caps _lengths at Entries ints and the lookup table at
+            // Entries * Dimensions floats, a product InitLookupTable computes as a plain int - unbounded,
+            // a 10-byte header wraps it negative (OverflowException) or asks for gigabytes (OOM). The
+            // shipped fixtures max out at dim*entries = 256, so this rejects nothing real.
+            if (Utils.ilog(Dimensions) + Utils.ilog(Entries) > 24)
+            {
+                throw new InvalidDataException("Codebook had an implausible entry count!");
+            }
 
             // init the storage
             _lengths = new int[Entries];
@@ -86,7 +102,30 @@ namespace NVorbis
                 var len = (int)packet.ReadBits(5) + 1;
                 for (var i = 0; i < Entries;)
                 {
+                    // libvorbis's checks, in its order and with its meaning (codebook.c, ordered case):
+                    // `length > 32` is tested BEFORE the run is written, so a book whose last run is 32 bits
+                    // long - the longest legal codeword, the field is 5 bits + 1 - is accepted. The cap is
+                    // also what bounds this loop: a count of 0 is legal ("no codeword has this length", and
+                    // what libvorbis's encoder emits for a length it skips: it checks only
+                    // `num > entries - i`), so such a run advances only len. A truncated header reads as an
+                    // endless series of zero-count runs - DataPacket.ReadBits has no EOF signal, past the end
+                    // it returns 0 - so without the cap this loop spins forever, a hang no catch can reach.
+                    if (len > 32)
+                    {
+                        throw new InvalidDataException("Codebook codeword too long!");
+                    }
+
+                    // ... and the EOF itself, which libvorbis's reader reports as num == -1 and ours cannot.
+                    if (packet.BitsRemaining < 1)
+                    {
+                        throw new InvalidDataException("Codebook lengths truncated!");
+                    }
+
                     var cnt = (int)packet.ReadBits(Utils.ilog(Entries - i));
+                    if (cnt > Entries - i)
+                    {
+                        throw new InvalidDataException("Codebook length count out of range!");
+                    }
 
                     while (--cnt >= 0)
                     {
@@ -162,10 +201,17 @@ namespace NVorbis
             }
         }
 
+        // Spec-mandated canonical Huffman assignment (Vorbis I spec 3.2.1), ported from libvorbis via
+        // the available[] next-free-codeword-per-length table. Not a from-scratch tree build: a subtly
+        // different codeword ordering would silently desync the bitstream. Cross-check the reference, not
+        // first principles, before changing.
         bool ComputeCodewords(bool sparse, int[] codewords, int[] codewordLengths, int[] len, int n, int[] values)
         {
             int i, k, m = 0;
-            uint[] available = new uint[32];
+            // 33, not 32: indexed by code length, and length 32 is legal (the length field is 5 bits + 1,
+            // and libvorbis's equivalent table is marker[33]). available[0] is the "no codeword slot left"
+            // sentinel, so index 32 must exist too.
+            uint[] available = new uint[33];
 
             for (k = 0; k < n; ++k) if (len[k] > 0) break;
             if (k == n) return true;
@@ -241,6 +287,8 @@ namespace NVorbis
                 for (var idx = 0; idx < Entries; idx++)
                 {
                     var last = 0.0;
+                    // long, not int: idxDiv *= lookupValueCount silently wraps as int once Dimensions > ~9,
+                    // producing a wrong moff and quietly corrupting this entry's lookup table (no throw).
                     var idxDiv = 1L;
                     for (var i = 0; i < Dimensions; i++)
                     {
@@ -284,6 +332,9 @@ namespace NVorbis
             return r;
         }
 
+        // Two-tier decode, not a bit-by-bit tree walk: codes up to TableBits get an O(1) direct-indexed
+        // prefix table lookup; only the rare longer codes pay the linear OverflowList scan. Don't collapse
+        // to a plain tree walk or one flat table sized to the longest code - both regress the hot path.
         public int DecodeScalar(IPacket packet)
         {
             var data = (int)packet.TryPeekBits(_prefixBitLength, out var bitsRead);
@@ -299,6 +350,12 @@ namespace NVorbis
 
             // nope, not possible... run through the overflow nodes
             data = (int)packet.TryPeekBits(_maxBits, out _);
+
+            // No overflow list means every code the prefix table can peek is short enough to be in it, so
+            // a peek that found nothing is a code this book does not define: a bad packet, reported the
+            // same way as the exhausted-book case below. (A *complete* code fills every table slot, so
+            // only an incomplete - corrupt - codebook reaches here with a null list.)
+            if (_overflowList == null) return -1;
 
             for (var i = 0; i < _overflowList.Count; i++)
             {

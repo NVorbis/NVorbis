@@ -18,7 +18,8 @@ namespace NVorbis
             var tags = new Dictionary<string, IReadOnlyList<string>>();
             for (var i = 0; i < comments.Length; i++)
             {
-                var parts = comments[i].Split('=');
+                // Split on the FIRST '=' only; values may legitimately contain '=' (e.g. base64 padding).
+                var parts = comments[i].Split(new[] { '=' }, 2);
                 if (parts.Length == 1)
                 {
                     parts = new[] { parts[0], string.Empty };
@@ -28,7 +29,7 @@ namespace NVorbis
                 if (bktIdx > -1 && parts[0][parts[0].Length - 1] == ']')
                 {
                     parts[1] = parts[0].Substring(bktIdx + 1, parts[0].Length - bktIdx - 2)
-                                       .ToUpper(System.Globalization.CultureInfo.CurrentCulture)
+                                       .ToUpperInvariant()
                                      + ": "
                                      + parts[1];
                     parts[0] = parts[0].Substring(0, bktIdx);
@@ -53,8 +54,13 @@ namespace NVorbis
             {
                 if (concatenate)
                 {
-                    return string.Join(Environment.NewLine, values.ToArray());
+                    // "\n", not Environment.NewLine: identical file bytes must give identical text on every
+                    // platform (this string is stored, compared and hashed by callers), and \n is what the
+                    // reference tool (vorbiscomment) writes between values (AUDIT finding 19).
+                    return string.Join("\n", values.ToArray());
                 }
+                // Last wins for a repeated key. Vorbis allows repeats with no spec-defined precedence, so
+                // this is a deliberate interpretation choice (first-wins would be equally valid), not a bug.
                 return values[values.Count - 1];
             }
             return string.Empty;
