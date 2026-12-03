@@ -217,7 +217,7 @@ namespace NVorbis.Ogg
                         var lastPacketIndex = lastPacketCount - 1;
                         // this will either be a continued packet OR the last packet of the last page
                         // in both cases that's precisely the value we need
-                        var lastPacket = CreatePacket(ref pageIndex, ref lastPacketIndex, false, 0, false, isContinued, lastPacketCount, 0, countGranulesOnly: true);
+                        var lastPacket = CreatePacket(ref pageIndex, ref lastPacketIndex, false, 0, false, isContinued, lastPacketCount, 0);
                         if (lastPacket == null)
                         {
                             throw new System.IO.InvalidDataException("Could not find end of continuation!");
@@ -245,9 +245,12 @@ namespace NVorbis.Ogg
                 throw new System.IO.InvalidDataException("Could not get found page?!");
             }
 
+            // if continued, the last packet doesn't end here, so it gets no granule position on this page.
+            // CreatePacket still needs the page's real count, or it takes the last COMPLETE packet for the
+            // continued one and walks into the next page (which a truncated stream doesn't have).
+            var pagePacketCount = packetCount;
             if (isContinued)
             {
-                // if continued, the last packet index doesn't apply
                 packetCount--;
             }
 
@@ -258,9 +261,7 @@ namespace NVorbis.Ogg
             {
                 gps[i] = endGP;
 
-                // it would be nice to pass false instead of isContinued, but (hypothetically) we don't know if getPacketGranuleCount(...) needs the whole thing...
-                // Vorbis doesn't, but someone might decide to try to use us for another purpose so we'll be good here.
-                var packet = CreatePacket(ref pageIndex, ref i, false, pageGranulePos, i == 0 && isResync, isContinued, packetCount, 0, countGranulesOnly: true);
+                var packet = CreatePacket(ref pageIndex, ref i, false, pageGranulePos, i == 0 && isResync, isContinued, pagePacketCount, 0);
                 if (packet == null)
                 {
                     throw new System.IO.InvalidDataException("Could not find end of continuation!");
@@ -433,10 +434,7 @@ namespace NVorbis.Ogg
             return _lastPacket;
         }
 
-        // countGranulesOnly marks the two seek-path walks that build a packet for one question: how many
-        // granules does it carry. They are the only callers that may see a packet whose continuation page is
-        // gone (a stream truncated mid-packet, with no EOS page); see the walk below.
-        private Packet CreatePacket(ref int pageIndex, ref int packetIndex, bool advance, long granulePos, bool isResync, bool isContinued, int packetCount, int pageOverhead, bool countGranulesOnly = false)
+        private Packet CreatePacket(ref int pageIndex, ref int packetIndex, bool advance, long granulePos, bool isResync, bool isContinued, int packetCount, int pageOverhead)
         {
             // Reuse an instance instead of allocating one: the advancing one (the reads, and the packet cached as
             // _lastPacket) and the other one (the granule-counting walks a seek does). Its data parts are added to
@@ -483,21 +481,7 @@ namespace NVorbis.Ogg
                     if (!_reader.GetPage(++contPageIdx, out granulePos, out isResync, out var isContinuation, out isContinued, out packetCount, out var contPageOverhead))
                     {
                         // no more pages?  In any case, we can't satify the request
-                        //
-                        // ...except the granule-counting walks (countGranulesOnly), which hit exactly this on a
-                        // stream truncated mid-packet: the continuation page is gone. Handing back the part we
-                        // do have is exact there -- the codec derives a packet's granule count from its header,
-                        // which lives in the first part, and a page's granule position counts only the packets
-                        // that END in it, so the missing tail contributes nothing to the granule math. (Those
-                        // walks read nothing off the packet but its granule count; the fields this leaves unset
-                        // -- granule position, end-of-stream -- are the decode path's.) Refusing it turned
-                        // "seek inside the last complete page of a truncated file" into "Could not find end of
-                        // continuation!" while the same file played from the front fine.
-                        // The decode path (advance: true, the only other caller) keeps returning null: a
-                        // truncated tail is not a decodable packet, so the linear decode stops at the last
-                        // page boundary.
-                        if (!countGranulesOnly) return null;
-                        break;
+                        return null;
                     }
                     pageOverhead += contPageOverhead;
 

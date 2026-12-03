@@ -225,17 +225,19 @@ namespace NVorbis.Tests
             Assert.Equal(total, reader.FramePosition);
         }
 
-        // A cut live recording: no EOS page, and the last page ends on a COMPLETE packet. On a fresh reader
+        // A cut live recording: no EOS page, and the last page ends on a COMPLETE packet (or mid-packet, the
+        // 3test row: there the seek walks used to look for the missing continuation page). On a fresh reader
         // (no TotalFrames, so the page scan is not marked complete) a seek just short of the end reads the
         // last page; a seek to its exact granule then hit FindPage's "last read page ends on the target"
         // branch, which answered one page past the last and threw "Could not get found page?!". That
         // granule is the stream's end, so it must land there and read nothing, as a cold seek does.
         [Theory]
-        [InlineData("2test.ogg")]
-        [InlineData("issue40test.ogg")]
-        public void StreamEndingOnCompletePacket_SeekNearEndThenToEnd_LandsAtEnd(string file)
+        [InlineData("2test.ogg", false)]
+        [InlineData("issue40test.ogg", false)]
+        [InlineData("3test.ogg", true)]
+        public void StreamCutBeforeEos_SeekNearEndThenToEnd_LandsAtEnd(string file, bool endsMidPacket)
         {
-            var (truncated, pageEndGranules) = TruncateBeforeEosPage(file, endsMidPacket: false);
+            var (truncated, pageEndGranules) = TruncateBeforeEosPage(file, endsMidPacket);
             var end = pageEndGranules[pageEndGranules.Length - 1];
 
             using var reader = new VorbisReader(new MemoryStream(truncated, writable: false), closeOnDispose: false);
