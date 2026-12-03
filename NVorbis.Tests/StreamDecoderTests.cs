@@ -379,6 +379,7 @@ namespace NVorbis.Tests
         [Theory]
         [InlineData(1, 16_777_215)]
         [InlineData(65_535, 131_072)]
+        [InlineData(32_768, 256)]   // ilog sum 16 + 9 = 25, one past the limit
         public void Codebook_ImplausibleDimensionsTimesEntries_RejectedBeforeAllocating(int dimensions, int entries)
         {
             var allocated = GC.GetAllocatedBytesForCurrentThread();
@@ -391,14 +392,18 @@ namespace NVorbis.Tests
                 "guard allocated " + (GC.GetAllocatedBytesForCurrentThread() - allocated) + " bytes");
         }
 
-        [Fact]
-        public void Codebook_CountsLibvorbisAllows_AreNotRejectedByTheBound()
+        // The spec's dimensions field is 16 bits and its only count bound is libvorbis's ilog sum. (libvorbis
+        // itself stores dim in a signed char, so it misreads anything over 127; NVorbis follows the spec.)
+        [Theory]
+        [InlineData(8, 16_384)]
+        [InlineData(33, 2)]         // over the 32-dimension cap NVorbis used to apply
+        [InlineData(32_768, 255)]   // ilog sum 16 + 8 = 24, exactly the limit
+        public void Codebook_CountsTheSpecAllows_AreNotRejectedByTheBound(int dimensions, int entries)
         {
-            // dim 8 × 16384 entries: ilog(8) + ilog(16384) = 19 ≤ 24, so libvorbis accepts the header and
-            // the bound must not reject it. It then runs out of packet in the length tree, so the packet
+            // The header passes the count bound, then runs out of packet in the length tree, so the packet
             // fails at the *next* guard -- proving the count guard let it through.
             var ex = ConstructAndCapture(ValidStreamHeader, ValidCommentsHeader(),
-                MakeBooksPacket(w => CodebookHeader(w, 8, 16_384)));
+                MakeBooksPacket(w => CodebookHeader(w, dimensions, entries)));
             Assert.IsType<InvalidDataException>(ex);
             Assert.DoesNotContain("implausible entry count", ex.Message);
         }

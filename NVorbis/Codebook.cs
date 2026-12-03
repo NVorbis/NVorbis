@@ -78,7 +78,7 @@ namespace NVorbis
             // Entries * Dimensions floats, a product InitLookupTable computes as a plain int - unbounded,
             // a 10-byte header wraps it negative (OverflowException) or asks for gigabytes (OOM). The
             // shipped fixtures max out at dim*entries = 256, so this rejects nothing real.
-            if (Dimensions > 32 || Utils.ilog(Dimensions) + Utils.ilog(Entries) > 24)
+            if (Utils.ilog(Dimensions) + Utils.ilog(Entries) > 24)
             {
                 throw new InvalidDataException("Codebook had an implausible entry count!");
             }
