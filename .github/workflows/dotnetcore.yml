@@ -23,6 +23,7 @@ jobs:
           dotnet-version: 10.x
       - name: Build with dotnet
         run: dotnet build --configuration Release
+      # On Windows the test project also targets net48, which runs the library's netstandard2.0 build.
       - name: Test with coverage
         run: dotnet test --configuration Release --no-build --collect:"XPlat Code Coverage" --results-directory ./coverage
       - name: Generate coverage report

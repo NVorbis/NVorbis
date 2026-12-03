@@ -223,11 +223,11 @@ namespace NVorbis.Tests
             var data = floor0.Unpack(unpackPacket, blockSize, channel: 0);
 
             var residue = new float[blockSize / 2];
-            Array.Fill(residue, 1f);
+            residue.AsSpan().Fill(1f);
 
             floor0.Apply(data, blockSize, residue);
 
-            Assert.All(residue, sample => Assert.True(float.IsFinite(sample), $"non-finite sample: {sample}"));
+            Assert.All(residue, sample => Assert.True(!float.IsNaN(sample) && !float.IsInfinity(sample), $"non-finite sample: {sample}"));
         }
 
         [Fact]
@@ -241,7 +241,7 @@ namespace NVorbis.Tests
             var data = floor0.Unpack(unpackPacket, blockSize, channel: 0);
 
             var residue = new float[blockSize / 2];
-            Array.Fill(residue, 1f);
+            residue.AsSpan().Fill(1f);
 
             floor0.Apply(data, blockSize, residue);
 
@@ -262,7 +262,7 @@ namespace NVorbis.Tests
             Assert.False(data.ExecuteChannel);
 
             var residue = new float[blockSize / 2];
-            Array.Fill(residue, 1f);
+            residue.AsSpan().Fill(1f);
             floor0.Apply(data, blockSize, residue);
 
             Assert.All(residue, sample => Assert.Equal(0f, sample));

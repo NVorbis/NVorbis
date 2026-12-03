@@ -779,7 +779,11 @@ namespace NVorbis.Tests
             // _modes[modeIndex] straight. Built by hand because reaching it through the constructor needs a
             // full valid setup header; a stream with a non-power-of-two mode count is not something an
             // encoder emits, so no fixture can carry one.
+#if NETFRAMEWORK
+            var decoder = (StreamDecoder)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(StreamDecoder));
+#else
             var decoder = (StreamDecoder)RuntimeHelpers.GetUninitializedObject(typeof(StreamDecoder));
+#endif
             SetDecoderField(decoder, "_modes", new IMode[5]);
             SetDecoderField(decoder, "_modeFieldBits", 3);
             SetDecoderField(decoder, "_packetProvider",

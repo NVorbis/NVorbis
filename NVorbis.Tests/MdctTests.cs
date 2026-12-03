@@ -123,7 +123,7 @@ namespace NVorbis.Tests
             ulong h = 14695981039346656037UL;
             foreach (var f in data)
             {
-                var bits = (uint)BitConverter.SingleToInt32Bits(f);
+                var bits = BitConverter.ToUInt32(BitConverter.GetBytes(f), 0);
                 for (int s = 0; s < 32; s += 8)
                 {
                     h ^= (bits >> s) & 0xFF;

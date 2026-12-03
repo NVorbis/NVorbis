@@ -237,7 +237,7 @@ namespace NVorbis.Tests
                 reader.SeekTo(target, SeekOrigin.Begin);
                 var buf = new float[reader.Channels * 256];
                 var n = reader.ReadSamples(buf, 0, buf.Length);
-                return buf[..n];
+                return buf.AsSpan(0, n).ToArray();
             }
 
             float[] DecodeThenSeek()
@@ -247,7 +247,7 @@ namespace NVorbis.Tests
                 reader.SeekTo(target, SeekOrigin.Begin);
                 var buf = new float[reader.Channels * 256];
                 var n = reader.ReadSamples(buf, 0, buf.Length);
-                return buf[..n];
+                return buf.AsSpan(0, n).ToArray();
             }
 
             Assert.Equal(FreshSeek(), DecodeThenSeek());
@@ -353,7 +353,7 @@ namespace NVorbis.Tests
                 var decoder = new StreamDecoder(innerA);
                 var buf = new float[decoder.Channels * 256];
                 var n = decoder.Read(buf);
-                fresh = buf[..n];
+                fresh = buf.AsSpan(0, n).ToArray();
             }
 
             var innerB = GetRealPacketProvider("3test.ogg", out var crB);

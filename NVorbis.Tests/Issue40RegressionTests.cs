@@ -69,7 +69,7 @@ namespace NVorbis.Tests
 
                 Assert.True(first > 0);
                 Assert.Equal(first, second);
-                Assert.Equal(buf1[..first], buf2[..second]);
+                Assert.Equal(buf1.AsSpan(0, first).ToArray(), buf2.AsSpan(0, second).ToArray());
             });
         }
 
