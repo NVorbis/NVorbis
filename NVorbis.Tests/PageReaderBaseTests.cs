@@ -222,6 +222,82 @@ namespace NVorbis.Tests
             Assert.True(last.IsEndOfStream);
         }
 
+        // A zero-length packet (lacing value 0 that does not end a continued packet) carries nothing. The
+        // seekable PageReader never counted them; the forward-only provider returned them, so the two providers
+        // handed the decoder different packet sequences, and the page granule could land on an empty packet.
+        // Both now skip them, and the granule goes to the last packet with data.
+        [Theory]
+        [InlineData(true, new byte[] { 2, 0, 3 })]
+        [InlineData(false, new byte[] { 2, 0, 3 })]
+        [InlineData(true, new byte[] { 2, 3, 0 })]
+        [InlineData(false, new byte[] { 2, 3, 0 })]
+        [InlineData(true, new byte[] { 0, 2, 3 })]
+        [InlineData(false, new byte[] { 0, 2, 3 })]
+        public void ZeroLengthPackets_AreSkipped_ByBothProviders(bool seekable, byte[] lacing)
+        {
+            var payloadLength = 0;
+            foreach (var l in lacing) payloadLength += l;
+            var payload = new byte[payloadLength];
+            for (var i = 0; i < payload.Length; i++) payload[i] = (byte)(0xC0 + i);
+            var pages = new[]
+            {
+                BuildOggPageWithLacing(0x2716, 0, 0L, isContinued: false, isBOS: true, new byte[] { 1 }, new byte[] { 0xA0 }),
+                BuildOggPageWithLacing(0x2716, 1, 100L, isContinued: false, isBOS: false, lacing, payload, isEOS: true),
+            };
+
+            var ms = new MemoryStream();
+            foreach (var p in pages) ms.Write(p, 0, p.Length);
+            ms.Position = 0;
+            using var cr = new ContainerReader(seekable ? ms : new ForwardOnlyStream(ms), closeOnDispose: true);
+            Assert.True(cr.TryInit());
+            var provider = cr.GetStreams()[0];
+            provider.GetNextPacket().Done();
+
+            var two = provider.GetNextPacket();
+            Assert.Equal(2 * 8, two.BitsRead + two.BitsRemaining);
+            Assert.Null(two.GranulePosition);
+            two.Done();
+
+            var three = provider.GetNextPacket();
+            Assert.Equal(3 * 8, three.BitsRead + three.BitsRemaining);
+            Assert.Equal(100L, three.GranulePosition);
+            Assert.True(three.IsEndOfStream);
+            three.Done();
+
+            Assert.Null(provider.GetNextPacket());
+        }
+
+        // A continuation page [0, 0]: the first 0 ends the packet continued from the page before, the second
+        // is an empty packet. The continued packet is the page's last real packet, so it gets the granule.
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void ContinuationEndedByZeroLacing_FollowedByEmptyPacket_GetsThePageGranule(bool seekable)
+        {
+            var pages = new[]
+            {
+                BuildOggPageWithLacing(0x2717, 0, 0L, isContinued: false, isBOS: true, new byte[] { 1 }, new byte[] { 0xA0 }),
+                BuildOggPageWithLacing(0x2717, 1, -1L, isContinued: false, isBOS: false, new byte[] { 255 }, new byte[255]),
+                BuildOggPageWithLacing(0x2717, 2, 500L, isContinued: true, isBOS: false, new byte[] { 0, 0 }, new byte[0], isEOS: true),
+            };
+
+            var ms = new MemoryStream();
+            foreach (var p in pages) ms.Write(p, 0, p.Length);
+            ms.Position = 0;
+            using var cr = new ContainerReader(seekable ? ms : new ForwardOnlyStream(ms), closeOnDispose: true);
+            Assert.True(cr.TryInit());
+            var provider = cr.GetStreams()[0];
+            provider.GetNextPacket().Done();
+
+            var spanning = provider.GetNextPacket();
+            Assert.Equal(255 * 8, spanning.BitsRead + spanning.BitsRemaining);
+            Assert.Equal(500L, spanning.GranulePosition);
+            Assert.True(spanning.IsEndOfStream);
+            spanning.Done();
+
+            Assert.Null(provider.GetNextPacket());
+        }
+
         // A damaged page whose segment table claims more body than it has swallows the real pages after it;
         // its CRC fails and the swallowed bytes are queued for the resync scan. A second candidate failing
         // while that queue was still non-empty built the merged queue but never stored it and rewound the old

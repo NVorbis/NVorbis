@@ -135,6 +135,8 @@ namespace NVorbis.Ogg
         // guarantee, and the netstandard2.0 build runs on Framework / Mono / Unity where nothing tests it.
         private bool GetPacket()
         {
+            // a resync seen on a page that held only zero-length packets belongs to the next packet returned
+            var carriedResync = false;
             while (true)
             {
                 // if we don't already have a page, grab it
@@ -162,6 +164,7 @@ namespace NVorbis.Ogg
                 }
 
                 // first, set flags from the start page
+                isResync |= carriedResync;
                 var contOverhead = dataStart;
                 var isFirst = packetIndex == 27;
                 if (isCont && isFirst)
@@ -176,6 +179,7 @@ namespace NVorbis.Ogg
                     if (packetIndex == 27 + pageBuf[26])
                     {
                         // ... so we'll just try the next page
+                        carriedResync = true;
                         continue;
                     }
                 }
@@ -184,8 +188,22 @@ namespace NVorbis.Ogg
                     contOverhead = 0;
                 }
 
-                // second, determine how long the packet is
+                // second, determine how long the packet is. Zero-length packets are skipped, as the seekable
+                // PageReader does (it never counts them), so both providers return the same packets.
                 var dataLen = GetPacketLength(pageBuf, ref packetIndex);
+                while (dataLen == 0 && packetIndex < 27 + pageBuf[26])
+                {
+                    dataLen = GetPacketLength(pageBuf, ref packetIndex);
+                }
+                if (dataLen == 0)
+                {
+                    // nothing but zero-length packets left on this page
+                    carriedResync = isResync;
+                    _pageBuf = pageBuf;
+                    _dataStart = dataStart;
+                    _packetIndex = packetIndex;
+                    continue;
+                }
                 var packetBuf = new Memory<byte>(pageBuf, dataStart, dataLen);
                 dataStart += dataLen;
 
@@ -288,13 +306,18 @@ namespace NVorbis.Ogg
 
         // Whether the packet that ends at packetIndex is the last one to COMPLETE on this page, so the page's
         // granule position is its end. On a continued page that is the packet before the continued one.
+        // Zero-length packets after it don't count: they are skipped.
         private bool IsLastCompletePacket(byte[] pageBuf, int packetIndex, bool isContinued)
         {
             var end = 27 + pageBuf[26];
             if (packetIndex == end) return !isContinued;
-            if (!isContinued) return false;
-            GetPacketLength(pageBuf, ref packetIndex);
-            return packetIndex == end;
+            while (packetIndex < end)
+            {
+                var len = GetPacketLength(pageBuf, ref packetIndex);
+                if (packetIndex == end && isContinued) return true;   // only the continued packet follows
+                if (len > 0) return false;
+            }
+            return !isContinued;
         }
 
         private int GetPacketLength(byte[] pageBuf, ref int packetIndex)
