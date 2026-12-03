@@ -416,7 +416,7 @@ namespace NVorbis.Tests
         // reader does that, because on a live forward-only stream the peek waits for the next page.
         [Theory]
         [InlineData(true)]
-        [InlineData(false, Skip = "forward-only: needs a peek that waits for the next page; open decision, see REVIEW-ebbf6da.md P8")]
+        [InlineData(false, Skip = "by design: forward-only can't peek without waiting for the next page, which breaks its streaming guarantees; such a file plays up to one block long")]
         public void EosFlagOnAnEmptyFinalPage_DecodesLikeTheOriginal(bool seekable)
         {
             var original = File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "TestFiles", "2test.ogg"));
