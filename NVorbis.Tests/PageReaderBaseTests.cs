@@ -298,50 +298,148 @@ namespace NVorbis.Tests
             Assert.Null(provider.GetNextPacket());
         }
 
-        // A damaged page whose segment table claims more body than it has swallows the real pages after it;
-        // its CRC fails and the swallowed bytes are queued for the resync scan. A second candidate failing
-        // while that queue was still non-empty built the merged queue but never stored it and rewound the old
-        // one to its start, so the scan replayed the same bytes forever: the seekable reader hung. Pages whose
-        // header lies in the queued bytes are still lost (their body is read from the stream, not the queue),
-        // so this asserts only that the reader ends and delivers the pages after the swallowed region, once.
-        [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public void DamagedPageSwallowingRealPages_ReaderTerminatesAndResumesAfterThem(bool seekable)
-        {
-            var pages = new System.Collections.Generic.List<byte[]>
-            {
-                BuildOggPageWithLacing(0x2715, 0, 0L, isContinued: false, isBOS: true, new byte[] { 1 }, new byte[] { 0xA0 }),
-                BuildOggPageWithLacing(0x2715, 1, 1L, isContinued: false, isBOS: false, new byte[] { 200 }, new byte[0]),
-            };
-            for (var i = 0; i < 12; i++)
-                pages.Add(BuildOggPageWithLacing(0x2715, 2 + i, 10L + i, isContinued: false, isBOS: false, new byte[] { 3 }, new byte[] { (byte)(0xB0 + i), 0, 0 }));
+        // ── Resync after damage (P7) ─────────────────────────────────────────────
+        //
+        // Each data page carries one 3-byte packet whose first byte names the page, so a test can say exactly
+        // which pages came back. On the seekable reader the packet bytes are re-read from the page's recorded
+        // offset, so a right first byte also proves the offset is right.
 
+        private static byte[] NamedPage(int serial, int seq, byte name) =>
+            BuildOggPageWithLacing(serial, seq, 10L + seq, isContinued: false, isBOS: seq == 0, new byte[] { 3 }, new byte[] { name, 0, 0 });
+
+        private static System.Collections.Generic.List<int> ReadFirstBytes(bool seekable, params byte[][] chunks)
+        {
             var ms = new MemoryStream();
-            foreach (var p in pages) ms.Write(p, 0, p.Length);
+            foreach (var c in chunks) ms.Write(c, 0, c.Length);
             ms.Position = 0;
 
             var read = System.Threading.Tasks.Task.Run(() =>
             {
                 using var cr = new ContainerReader(seekable ? ms : new ForwardOnlyStream(ms), closeOnDispose: true);
-                Assert.True(cr.TryInit());
-                var provider = cr.GetStreams()[0];
                 var got = new System.Collections.Generic.List<int>();
+                if (!cr.TryInit()) return got;
+                var provider = cr.GetStreams()[0];
                 NVorbis.Contracts.IPacket pk;
-                while (got.Count < 100 && (pk = provider.GetNextPacket()) != null)
+                while (got.Count < 1000 && (pk = provider.GetNextPacket()) != null)
                 {
                     got.Add((int)pk.ReadBits(8));
                     pk.Done();
                 }
+                if (seekable && got.Count > 0)
+                {
+                    // second pass: every page is re-read from the offset recorded for it
+                    provider.SeekTo(0, 0);
+                    var again = new System.Collections.Generic.List<int>();
+                    while (again.Count < 1000 && (pk = provider.GetNextPacket()) != null)
+                    {
+                        again.Add((int)pk.ReadBits(8));
+                        pk.Done();
+                    }
+                    Assert.True(System.Linq.Enumerable.SequenceEqual(got, again), $"re-read from the recorded offsets: [{string.Join(",", got)}] then [{string.Join(",", again)}]");
+                }
                 return got;
             });
             Assert.True(read.Wait(TimeSpan.FromSeconds(10)), "the reader did not finish: the resync scan is looping");
+            return read.Result;
+        }
 
-            var first = read.Result;
-            Assert.Equal(0xA0, first[0]);
-            Assert.Equal(first.Count, new System.Collections.Generic.HashSet<int>(first).Count);
-            Assert.Contains(0xBA, first);
-            Assert.Contains(0xBB, first);
+        // The sync scan accepted a page only when its "OggS" landed at the start of the header buffer (the
+        // 2020 base-class refactor dropped the move-to-front step), so most junk lengths lost the next page:
+        // with junk in front of the first page, the file did not open at all.
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void JunkBeforeAPage_OfAnyLength_IsSkipped(bool seekable)
+        {
+            for (var junk = 0; junk <= 60; junk++)
+            {
+                var garbage = new byte[junk];
+                for (var k = 0; k < junk; k++) garbage[k] = (byte)(0x11 + k);
+
+                var front = ReadFirstBytes(seekable, garbage, NamedPage(0x2720, 0, 0xA0), NamedPage(0x2720, 1, 0xA1));
+                Assert.True(new[] { 0xA0, 0xA1 }.AsSpan().SequenceEqual(front.ToArray().AsSpan()), $"junk {junk} before the first page: got [{string.Join(",", front)}]");
+
+                var mid = ReadFirstBytes(seekable, NamedPage(0x2720, 0, 0xA0), garbage, NamedPage(0x2720, 1, 0xA1), NamedPage(0x2720, 2, 0xA2));
+                Assert.True(new[] { 0xA0, 0xA1, 0xA2 }.AsSpan().SequenceEqual(mid.ToArray().AsSpan()), $"junk {junk} between pages: got [{string.Join(",", mid)}]");
+            }
+        }
+
+        // A real page whose header starts INSIDE a damaged page's segment table. With 1 segment, its body is
+        // already in the header buffer behind its segment table and must be read from there; with 250, its
+        // header + segment table runs past the 305-byte header buffer unless the scan moves it to the front.
+        [Theory]
+        [InlineData(true, 1)]
+        [InlineData(false, 1)]
+        [InlineData(true, 250)]
+        [InlineData(false, 250)]
+        public void PageStartingInsideADamagedPagesSegmentTable_IsRecovered(bool seekable, int segments)
+        {
+            var lacing = new byte[segments];
+            for (var k = 0; k < segments; k++) lacing[k] = 1;
+            var body = new byte[segments];
+            body[0] = 0xC0;
+            var inner = BuildOggPageWithLacing(0x2722, 1, 11L, isContinued: false, isBOS: false, lacing, body);
+
+            // the damaged page: 255 segments, the inner page's bytes from segment 10 on; its body is the rest of
+            // the inner page, then zeros up to the length its segment table claims; its CRC is broken
+            const int At = 10;
+            var damagedLacing = new byte[255];
+            var inLacing = Math.Min(inner.Length, 255 - At);
+            Buffer.BlockCopy(inner, 0, damagedLacing, At, inLacing);
+            var claimed = 0;
+            foreach (var l in damagedLacing) claimed += l;
+            var damagedBody = new byte[claimed];
+            Assert.True(claimed >= inner.Length - inLacing, "the damaged page's body must hold the rest of the inner page");
+            Buffer.BlockCopy(inner, inLacing, damagedBody, 0, inner.Length - inLacing);
+            var damaged = BuildOggPageWithLacing(0x2722, 1, 11L, isContinued: false, isBOS: false, damagedLacing, damagedBody);
+            damaged[22] ^= 0xFF;
+
+            // the inner page holds `segments` one-byte packets: 0xC0, then zeros
+            var expected = new System.Collections.Generic.List<int> { 0xA0 };
+            for (var k = 0; k < segments; k++) expected.Add(body[k]);
+            expected.Add(0xA2);
+            var got = ReadFirstBytes(seekable, NamedPage(0x2722, 0, 0xA0), damaged, NamedPage(0x2722, 2, 0xA2));
+            Assert.Equal(expected, got);
+        }
+
+        // Two damaged pages in a row (bad CRC). The second failing while the first's bytes were still queued
+        // used to replay the queue forever on the seekable reader.
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void TwoPagesWithBadCrc_AreSkipped_AndTheRestRead(bool seekable)
+        {
+            var bad1 = NamedPage(0x2721, 1, 0xEE);
+            var bad2 = NamedPage(0x2721, 2, 0xEF);
+            bad1[27 + 1] ^= 0xFF;  // body byte: the CRC no longer matches
+            bad2[27 + 1] ^= 0xFF;
+
+            var got = ReadFirstBytes(seekable, NamedPage(0x2721, 0, 0xA0), bad1, bad2, NamedPage(0x2721, 3, 0xA3), NamedPage(0x2721, 4, 0xA4));
+            Assert.Equal(new[] { 0xA0, 0xA3, 0xA4 }, got);
+        }
+
+        // A damaged page whose segment table claims more body than it has swallows the real pages after it; its
+        // CRC fails and the swallowed bytes are queued for the resync scan. Every real page must come back, in
+        // order, once: before, the seekable reader hung (P3) and the pages found in the queued bytes read their
+        // body from the stream past the queue, so all but the last two were lost.
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void DamagedPageSwallowingRealPages_EveryRealPageComesBack(bool seekable)
+        {
+            var chunks = new System.Collections.Generic.List<byte[]>
+            {
+                NamedPage(0x2715, 0, 0xA0),
+                BuildOggPageWithLacing(0x2715, 1, 1L, isContinued: false, isBOS: false, new byte[] { 200 }, new byte[0]),
+            };
+            var expected = new System.Collections.Generic.List<int> { 0xA0 };
+            for (var k = 0; k < 12; k++)
+            {
+                chunks.Add(NamedPage(0x2715, 2 + k, (byte)(0xB0 + k)));
+                expected.Add(0xB0 + k);
+            }
+
+            Assert.Equal(expected, ReadFirstBytes(seekable, chunks.ToArray()));
         }
 
         // AUDIT finding 9: ForwardOnlyPacketProvider.GetPacket() handled "this page carried only the partial

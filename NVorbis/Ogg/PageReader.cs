@@ -133,17 +133,19 @@ namespace NVorbis.Ogg
 
         protected override void SaveNextPageSearch()
         {
-            _nextPageOffset = StreamPosition;
+            // the stream is ahead of the scan by whatever is still queued from a resync
+            _nextPageOffset = StreamPosition - QueuedBytes;
         }
 
         protected override void PrepareStreamForNextPage()
         {
             SeekStream(_nextPageOffset);
+            ClearQueue();   // re-read from _nextPageOffset instead; a seek elsewhere may have run in between
         }
 
         protected override bool AddPage(int streamSerial, byte[] pageBuf, int pageLength, bool isResync)
         {
-            PageOffset = StreamPosition - pageLength;
+            PageOffset = StreamPosition - QueuedBytes - pageLength;
             ParsePageHeader(pageBuf, streamSerial, isResync);
 
             // if the page doesn't have any packets, we can't use it
