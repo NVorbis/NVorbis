@@ -59,7 +59,8 @@ namespace NVorbis.Tests
             // One call, asking for every remaining frame: a single Read must deliver the whole tail (the
             // point of the clamp is that the read STOPS there, too -- a short read is as much a symptom as
             // an over-long one).
-            var buf = new float[framesWanted * channels];
+            // Room past the tail, so an over-long read shows up as got > framesWanted instead of being capped.
+            var buf = new float[(framesWanted + 256) * channels];
             var got = reader.ReadSamples(buf, 0, buf.Length);
 
             Assert.Equal(framesWanted * channels, got);
