@@ -616,6 +616,15 @@ namespace NVorbis
         {
             // decode the next packet now so we can start overlapping with it
             var curPacket = DecodeNextPacket(out var startIndex, out var validLen, out var totalLen, out var isEndOfStream, out framePosition, out var bitsRead, out var bitsRemaining, out var containerOverheadBits);
+            // A page's last packet whose EOS flag the container could not set yet (the end-of-stream page came
+            // after it and held no packet, or the stream just stops) is still the stream's last if nothing
+            // follows. Find out now: the trim below must happen before its samples go out, and the drain clamp
+            // can't take them back. Seekable only: the packet is decoded, so peeking just reads early the page
+            // the next call reads anyway; on a forward-only stream it would wait for the next page to arrive.
+            if (curPacket != null && framePosition.HasValue && !isEndOfStream && _packetProvider.CanSeek && _packetProvider.PeekNextPacket() == null)
+            {
+                isEndOfStream = true;
+            }
             _eosFound |= isEndOfStream;
             // Remember the newest page-completing granule so a forward-only drain knows where the stream ends
             // (see the drain clamp in Read).  Granules are monotonic, so the latest is the furthest.

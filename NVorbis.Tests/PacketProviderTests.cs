@@ -63,6 +63,8 @@ namespace NVorbis.Tests
                 new Memory<byte>(new byte[1]);
 
             public void AddPage() { }
+
+            public void AddEmptyPage() { }
             public void SetEndOfStream() { }
         }
 
@@ -118,6 +120,8 @@ namespace NVorbis.Tests
                 new Memory<byte>(new byte[1]);
 
             public void AddPage() { }
+
+            public void AddEmptyPage() { }
             public void SetEndOfStream() { }
         }
 
@@ -171,6 +175,8 @@ namespace NVorbis.Tests
                 new Memory<byte>(new byte[1]);
 
             public void AddPage() { }
+
+            public void AddEmptyPage() { }
             public void SetEndOfStream() { }
         }
 

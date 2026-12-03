@@ -148,8 +148,19 @@ namespace NVorbis.Ogg
             PageOffset = StreamPosition - QueuedBytes - pageLength;
             ParsePageHeader(pageBuf, streamSerial, isResync);
 
-            // if the page doesn't have any packets, we can't use it
-            if (PacketCount == 0) return false;
+            // A page with no packets (no segments, or only empty ones) has nothing to index, but it is still its
+            // stream's page: it may be the one that says end of stream. Rejecting it made PageReaderBase ignore
+            // the stream's serial, losing every page after it. An unknown stream can't start on one.
+            if (PacketCount == 0)
+            {
+                if (!_streamReaders.TryGetValue(streamSerial, out var known)) return false;
+                known.AddEmptyPage();
+                if ((PageFlags & PageFlags.EndOfStream) == PageFlags.EndOfStream)
+                {
+                    _streamReaders.Remove(streamSerial);
+                }
+                return true;
+            }
 
             ReadPackets(_packets, new Span<byte>(pageBuf, 27, pageBuf[26]), new Memory<byte>(pageBuf, 27 + pageBuf[26], pageLength - 27 - pageBuf[26]), (pageBuf[5] & 1) != 0);
             _hasPackets = true;

@@ -10,6 +10,7 @@ namespace NVorbis.Ogg
         private readonly List<long> _pageOffsets = new List<long>();
 
         private int _lastSeqNbr;
+        private bool _resyncBeforeEmptyPage;
         private int? _firstDataPageIndex;
         private long _maxGranulePos;
 
@@ -88,7 +89,7 @@ namespace NVorbis.Ogg
                     HasAllPages = true;
                 }
 
-                if (_reader.IsResync.Value || (_lastSeqNbr != 0 && _lastSeqNbr + 1 != _reader.SequenceNumber))
+                if (_reader.IsResync.Value || _resyncBeforeEmptyPage || (_lastSeqNbr != 0 && _lastSeqNbr + 1 != _reader.SequenceNumber))
                 {
                     // as a practical matter, if the sequence numbers are "wrong", our logical stream is now out of sync
                     // so whether the page header sync was lost or we just got an out of order page / sequence jump, we're counting it as a resync
@@ -100,6 +101,20 @@ namespace NVorbis.Ogg
                 }
 
                 _lastSeqNbr = _reader.SequenceNumber;
+                _resyncBeforeEmptyPage = false;
+            }
+        }
+
+        // A page of this stream with no packets: not indexed, but it keeps the sequence count, carries a resync
+        // to the next page, and may be the end-of-stream page.
+        public void AddEmptyPage()
+        {
+            if (HasAllPages) return;
+            _resyncBeforeEmptyPage |= _reader.IsResync.Value || (_lastSeqNbr != 0 && _lastSeqNbr + 1 != _reader.SequenceNumber);
+            _lastSeqNbr = _reader.SequenceNumber;
+            if ((_reader.PageFlags & PageFlags.EndOfStream) != 0)
+            {
+                HasAllPages = true;
             }
         }
 

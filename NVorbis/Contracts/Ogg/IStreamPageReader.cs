@@ -9,6 +9,12 @@ namespace NVorbis.Contracts.Ogg
         void AddPage();
 
         /// <summary>
+        /// Records a page of this stream that holds no packets: it is not indexed, but it counts for sequence
+        /// numbers and resyncs, and may be the end-of-stream page.
+        /// </summary>
+        void AddEmptyPage();
+
+        /// <summary>
         /// Gets the data of one packet of the given page, or <see cref="Memory{T}.Empty"/> if that page has no such packet.
         /// </summary>
         /// <remarks>

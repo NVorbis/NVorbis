@@ -298,6 +298,106 @@ namespace NVorbis.Tests
             Assert.Null(provider.GetNextPacket());
         }
 
+        // ── Pages with no packets ───────────────────────────────────────────────
+        //
+        // A page with no segments, or only empty packets, is legal Ogg (a muxer can emit one just to carry the
+        // end-of-stream flag). Both readers rejected it, and PageReaderBase then ignored the stream's serial:
+        // every page after it was lost.
+
+        [Theory]
+        [InlineData(true, true)]
+        [InlineData(false, true)]
+        [InlineData(true, false)]
+        [InlineData(false, false)]
+        public void PageWithNoPackets_MidStream_DoesNotLoseTheRestOfTheStream(bool seekable, bool oneEmptySegment)
+        {
+            var pages = new[]
+            {
+                NamedPage(0x2730, 0, 0xA0),
+                NamedPage(0x2730, 1, 0xA1),
+                BuildOggPageWithLacing(0x2730, 2, 11L, isContinued: false, isBOS: false,
+                    oneEmptySegment ? new byte[] { 0 } : new byte[0], new byte[0]),
+                BuildOggPageWithLacing(0x2730, 3, 13L, isContinued: false, isBOS: false, new byte[] { 3 }, new byte[] { 0xA3, 0, 0 }, isEOS: true),
+            };
+            var ms = new MemoryStream();
+            foreach (var p in pages) ms.Write(p, 0, p.Length);
+            ms.Position = 0;
+            using var cr = new ContainerReader(seekable ? ms : new ForwardOnlyStream(ms), closeOnDispose: true);
+            Assert.True(cr.TryInit());
+            var provider = cr.GetStreams()[0];
+            provider.GetNextPacket().Done();
+            provider.GetNextPacket().Done();
+
+            var last = provider.GetNextPacket();
+            Assert.NotNull(last);
+            Assert.Equal(0xA3, (int)last.ReadBits(8));
+            Assert.Equal(13L, last.GranulePosition);
+            Assert.True(last.IsEndOfStream);
+            Assert.False(last.IsResync);   // the empty page kept the sequence count
+            last.Done();
+            Assert.Null(provider.GetNextPacket());
+        }
+
+        // A real file whose end-of-stream flag is on an extra, empty page after its last audio page must decode
+        // exactly what the original decodes. The last packet can't carry the flag (its page didn't), and the
+        // decoder must trim it before its samples go out, so it peeks for a next packet; only the seekable
+        // reader does that, because on a live forward-only stream the peek waits for the next page.
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false, Skip = "forward-only: needs a peek that waits for the next page; open decision, see REVIEW-ebbf6da.md P8")]
+        public void EosFlagOnAnEmptyFinalPage_DecodesLikeTheOriginal(bool seekable)
+        {
+            var original = File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "TestFiles", "2test.ogg"));
+
+            // find the EOS page, clear its flag, and append an empty EOS page with the same granule
+            var pos = 0;
+            while (original[pos + 5] != 0x04 && (original[pos + 5] & 0x04) == 0)
+            {
+                int seg = original[pos + 26], body = 0;
+                for (var k = 0; k < seg; k++) body += original[pos + 27 + k];
+                pos += 27 + seg + body;
+            }
+            Assert.Equal(original.Length, pos + 27 + original[pos + 26] + SumLacing(original, pos));
+            var moved = new byte[original.Length];
+            Buffer.BlockCopy(original, 0, moved, 0, original.Length);
+            moved[pos + 5] &= unchecked((byte)~0x04);
+            var lastPage = new byte[original.Length - pos];
+            Buffer.BlockCopy(moved, pos, lastPage, 0, lastPage.Length);
+            Buffer.BlockCopy(new byte[4], 0, lastPage, 22, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(ComputeOggCrc(lastPage)), 0, moved, pos + 22, 4);
+            var empty = BuildOggPageWithLacing(BitConverter.ToInt32(original, pos + 14), BitConverter.ToInt32(original, pos + 18) + 1,
+                BitConverter.ToInt64(original, pos + 6), isContinued: false, isBOS: false, new byte[0], new byte[0], isEOS: true);
+            var withEmpty = new byte[moved.Length + empty.Length];
+            Buffer.BlockCopy(moved, 0, withEmpty, 0, moved.Length);
+            Buffer.BlockCopy(empty, 0, withEmpty, moved.Length, empty.Length);
+
+            var expected = DecodeAll(new MemoryStream(original), seekable);
+            var actual = DecodeAll(new MemoryStream(withEmpty), seekable);
+            Assert.Equal(expected.Length, actual.Length);
+            Assert.True(System.Linq.Enumerable.SequenceEqual(expected, actual), "decoded samples differ");
+        }
+
+        private static int SumLacing(byte[] b, int pos)
+        {
+            var sum = 0;
+            for (var k = 0; k < b[pos + 26]; k++) sum += b[pos + 27 + k];
+            return sum;
+        }
+
+        private static float[] DecodeAll(Stream source, bool seekable)
+        {
+            using var reader = new VorbisReader(seekable ? source : new ForwardOnlyStream(source), closeOnDispose: true);
+            reader.ClipSamples = false;
+            var all = new System.Collections.Generic.List<float>();
+            var buf = new float[4096];
+            int n;
+            while ((n = reader.ReadSamples(buf, 0, buf.Length)) > 0)
+            {
+                for (var k = 0; k < n; k++) all.Add(buf[k]);
+            }
+            return all.ToArray();
+        }
+
         // ── Resync after damage (P7) ─────────────────────────────────────────────
         //
         // Each data page carries one 3-byte packet whose first byte names the page, so a test can say exactly
