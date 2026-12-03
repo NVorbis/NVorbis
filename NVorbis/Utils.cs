@@ -4,6 +4,9 @@ namespace NVorbis
 {
     static class Utils
     {
+        // The largest float below 1.0 (since 31901ca, 2013), so converting to int16 is clean: x * 32768 stays
+        // inside (-32768, 32768) and truncates to -32767..32767, where a full-scale 1.0f would give 32768 and
+        // wrap. (A rounding conversion still needs x * 32767: 0.99999994f * 32768 rounds to 32768.)
         const float ClipThreshold = 0.99999994f;
         static internal int ilog(int x)
         {
