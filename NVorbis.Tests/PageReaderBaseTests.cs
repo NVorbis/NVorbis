@@ -298,6 +298,56 @@ namespace NVorbis.Tests
             Assert.Null(provider.GetNextPacket());
         }
 
+        // ── Seek: the previous page's spanning packet ───────────────────────────
+        //
+        // Seeking into a page that starts with the tail of a packet from the page before needs that packet's
+        // granule count: PacketProvider.GetPreviousPageInfo builds it by walking into the target page. Here a
+        // packet's granule count is its byte length, so a walk that stops at the page boundary counts 255
+        // instead of 260 and the seek reports the wrong start granule.
+        //
+        //   page 1: A (10 bytes)                 granule 10   (first data page)
+        //   page 2: B (20), C starts (255)       granule 30   (continued)
+        //   page 3: C ends (5), D (40)           granule 330  (C ends at 30 + 260 = 290, D at 330)
+        //   page 4: E (50)                       granule 380  (EOS)
+        [Theory]
+        [InlineData(100, 30L, 260)]   // inside C: C starts at 30
+        [InlineData(300, 290L, 40)]   // inside D: D starts where C ends
+        public void SeekIntoAPageStartingWithAContinuation_CountsTheWholeSpanningPacket(long target, long expectedStart, int expectedLength)
+        {
+            var c = new byte[260];
+            c[0] = 0xC0;
+            var pages = new[]
+            {
+                BuildOggPageWithLacing(0x2740, 0, 0L, isContinued: false, isBOS: true, new byte[] { 1 }, new byte[1]),
+                BuildOggPageWithLacing(0x2740, 1, 10L, isContinued: false, isBOS: false, new byte[] { 10 }, new byte[10]),
+                BuildOggPageWithLacing(0x2740, 2, 30L, isContinued: false, isBOS: false, new byte[] { 20, 255 },
+                    Concat(new byte[20], c.AsSpan(0, 255).ToArray())),
+                BuildOggPageWithLacing(0x2740, 3, 330L, isContinued: true, isBOS: false, new byte[] { 5, 40 },
+                    Concat(c.AsSpan(255, 5).ToArray(), new byte[40])),
+                BuildOggPageWithLacing(0x2740, 4, 380L, isContinued: false, isBOS: false, new byte[] { 50 }, new byte[50], isEOS: true),
+            };
+            var ms = new MemoryStream();
+            foreach (var p in pages) ms.Write(p, 0, p.Length);
+            ms.Position = 0;
+            using var cr = new ContainerReader(ms, closeOnDispose: true);
+            Assert.True(cr.TryInit());
+            var provider = cr.GetStreams()[0];
+
+            int ByteLength(NVorbis.Contracts.IPacket packet) => (packet.BitsRead + packet.BitsRemaining) / 8;
+            Assert.Equal(expectedStart, provider.SeekTo(target, 0, ByteLength));
+
+            var landed = provider.GetNextPacket();
+            Assert.Equal(expectedLength, ByteLength(landed));
+        }
+
+        private static byte[] Concat(byte[] a, byte[] b)
+        {
+            var r = new byte[a.Length + b.Length];
+            Buffer.BlockCopy(a, 0, r, 0, a.Length);
+            Buffer.BlockCopy(b, 0, r, a.Length, b.Length);
+            return r;
+        }
+
         // ── Pages with no packets ───────────────────────────────────────────────
         //
         // A page with no segments, or only empty packets, is legal Ogg (a muxer can emit one just to carry the
