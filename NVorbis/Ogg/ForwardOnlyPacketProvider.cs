@@ -9,6 +9,7 @@ namespace NVorbis.Ogg
     {
         private int _lastSeqNo;
         private bool _resyncBeforeEmptyPage;
+        private bool _hasPages;
         private readonly Queue<(byte[] buf, bool isResync)> _pageQueue = new Queue<(byte[] buf, bool isResync)>();
 
         private readonly IPageReader _reader;
@@ -73,15 +74,16 @@ namespace NVorbis.Ogg
             // carries that packet's terminator, and dropping it loses the packet (AUDIT finding 21).
             // Any other page without data is still this stream's (it may be the EOS page): accept it so the
             // page reader doesn't ignore the stream from here on, but queue nothing; its resync, if any, goes
-            // to the next page queued.
+            // to the next page queued. A stream can't START on one, as with the seekable reader.
             if (ttl == 0 && !(((PageFlags)buf[5] & PageFlags.ContinuesPacket) != 0 && buf[26] > 0))
             {
                 _resyncBeforeEmptyPage |= isResync;
-                return true;
+                return _hasPages;
             }
 
             _pageQueue.Enqueue((buf, isResync || _resyncBeforeEmptyPage));
             _resyncBeforeEmptyPage = false;
+            _hasPages = true;
             return true;
         }
 

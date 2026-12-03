@@ -388,6 +388,28 @@ namespace NVorbis.Tests
             Assert.Null(provider.GetNextPacket());
         }
 
+        // An unknown stream can't start on a page with no packets: both readers ignore it, as the seekable one
+        // always did, so a stream whose BOS page carries nothing isn't reported.
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void StreamStartingOnAPageWithNoPackets_IsNotReported(bool seekable)
+        {
+            var pages = new[]
+            {
+                BuildOggPageWithLacing(0x2731, 0, 0L, isContinued: false, isBOS: true, new byte[0], new byte[0]),
+                NamedPage(0x2731, 1, 0xA1),
+            };
+            var ms = new MemoryStream();
+            foreach (var p in pages) ms.Write(p, 0, p.Length);
+            ms.Position = 0;
+            var reported = 0;
+            using var cr = new ContainerReader(seekable ? ms : new ForwardOnlyStream(ms), closeOnDispose: true);
+            cr.NewStreamCallback = _ => { reported++; return true; };
+            cr.TryInit();
+            Assert.Equal(0, reported);
+        }
+
         // A real file whose end-of-stream flag is on an extra, empty page after its last audio page must decode
         // exactly what the original decodes. The last packet can't carry the flag (its page didn't), and the
         // decoder must trim it before its samples go out, so it peeks for a next packet; only the seekable
