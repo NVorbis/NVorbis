@@ -346,10 +346,11 @@ namespace NVorbis
                 // = 255 is the last table entry. Clamping here, in the loop that already copies the posts
                 // back, covers the endpoint posts, the delta path and the range/multiplier pairs in one
                 // place. libvorbis guards the same lookup by clamping the multiplied index to [0,255]
-                // (floor1_inverse2): for the 256/128/86 pairs the two clamps land on the same table entry
-                // (127×3 → 255 = 85×3), and for 64×4 a saturated delta lands on table[252] where libvorbis
-                // uses table[255] - both the top of the curve, 6% apart, and unreachable for anything an
-                // encoder emits, since that pair reads its posts with 6 bits (63 = the cap).
+                // (floor1_inverse2), i.e. AFTER multiplying. For 256×1 and 86×3 the two clamps land on the
+                // same entry (255 = 85×3); for 128×2 a saturated post lands on table[254] and for 64×4 on
+                // table[252], where libvorbis uses table[255]: 6% and 17% lower,
+                // and unreachable for anything an encoder emits: those two pairs read their posts with 7 and 6
+                // bits, so 127 and 63 are already the largest values.
                 var y = finalY[i];
                 if (y < 0)
                 {

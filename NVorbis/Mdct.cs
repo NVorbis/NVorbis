@@ -369,8 +369,9 @@ namespace NVorbis
             // (public guard in Reverse, plus StreamDecoder's header check). For every such n,
             // all cursors stay inside the arrays they were taken from: buffer [0, n), the
             // reused scratch [0, n/2), and the _a/_b/_c/_bitrev tables within their own lengths.
-            // Checked exhaustively (SafeMdctExperiment/bounds_check.py) and guarded at runtime
-            // by MdctTests.Reverse_NeverWritesOutsideSampleCount + Reverse_MatchesNaiveSpecImdct.
+            // Checked exhaustively for every legal n by replaying each cursor's integer index math in a
+            // script (issue #83; not kept in the repo), and guarded by the tests
+            // MdctTests.Reverse_NeverWritesOutsideSampleCount + Reverse_MatchesNaiveSpecImdct.
             // The k00_20/v41_21-style names only make sense against the stb_vorbis/libvorbis C
             // reference; don't rename to "clean up" without re-deriving the index math from that reference.
             void step3_iter0_loop(int n, float[] e, int i_off, int k_off)
