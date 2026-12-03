@@ -188,6 +188,40 @@ namespace NVorbis.Tests
             Assert.Equal(5 * 8, next.BitsRead + next.BitsRemaining);
         }
 
+        // A packet's granule position and end-of-stream flag belong to the page it ENDS on. The forward-only
+        // provider took them from the page it started on, so a last packet that spilled onto the EOS page got
+        // neither, and the decoder's end trim (which needs both) let it play past the stream's true end.
+        // The [0] row is an EOS page that holds only the empty tail of a packet of exactly 255 bytes.
+        [Theory]
+        [InlineData(true, 10)]
+        [InlineData(true, 0)]
+        [InlineData(false, 10)]
+        [InlineData(false, 0)]
+        public void LastPacketEndingOnTheEosPage_GetsThatPagesGranuleAndEos(bool seekable, int tailLength)
+        {
+            var pages = new[]
+            {
+                BuildOggPageWithLacing(0x2714, 0, 0L, isContinued: false, isBOS: true, new byte[] { 1 }, new byte[1]),
+                BuildOggPageWithLacing(0x2714, 1, -1L, isContinued: false, isBOS: false, new byte[] { 255 }, new byte[255]),
+                BuildOggPageWithLacing(0x2714, 2, 1000L, isContinued: true, isBOS: false,
+                    new[] { (byte)tailLength }, new byte[tailLength], isEOS: true),
+            };
+
+            var ms = new MemoryStream();
+            foreach (var p in pages) ms.Write(p, 0, p.Length);
+            ms.Position = 0;
+            using var cr = new ContainerReader(seekable ? ms : new ForwardOnlyStream(ms), closeOnDispose: true);
+            Assert.True(cr.TryInit());
+            var provider = cr.GetStreams()[0];
+
+            provider.GetNextPacket().Done();
+            var last = provider.GetNextPacket();
+            Assert.NotNull(last);
+            Assert.Equal((255 + tailLength) * 8, last.BitsRead + last.BitsRemaining);
+            Assert.Equal(1000L, last.GranulePosition);
+            Assert.True(last.IsEndOfStream);
+        }
+
         // AUDIT finding 9: ForwardOnlyPacketProvider.GetPacket() handled "this page carried only the partial
         // tail of the packet I am skipping, so try the next page" with `return GetPacket()` -- one stack frame
         // per such page. A stream built out of them overflowed the stack, which kills the process and cannot
@@ -248,12 +282,12 @@ namespace NVorbis.Tests
 
         // lacing values, not a single <= 255-byte payload: BuildOggPage above covers the one-packet case.
         private static byte[] BuildOggPageWithLacing(int serial, int seqNo, long granule, bool isContinued,
-                                                     bool isBOS, byte[] lacing, byte[] payload)
+                                                     bool isBOS, byte[] lacing, byte[] payload, bool isEOS = false)
         {
             var page = new byte[27 + lacing.Length + payload.Length];
             page[0] = 0x4f; page[1] = 0x67; page[2] = 0x67; page[3] = 0x53; // "OggS"
             page[4] = 0;                                                   // version
-            page[5] = (byte)((isBOS ? 0x02 : 0) | (isContinued ? 0x01 : 0)); // header type flags
+            page[5] = (byte)((isBOS ? 0x02 : 0) | (isContinued ? 0x01 : 0) | (isEOS ? 0x04 : 0)); // header type flags
             Buffer.BlockCopy(BitConverter.GetBytes(granule), 0, page, 6, 8);
             Buffer.BlockCopy(BitConverter.GetBytes(serial), 0, page, 14, 4);
             Buffer.BlockCopy(BitConverter.GetBytes(seqNo), 0, page, 18, 4);

@@ -190,38 +190,13 @@ namespace NVorbis.Ogg
                 dataStart += dataLen;
 
                 // third, determine if the packet is the last one in the page
-                var isLast = packetIndex == 27 + pageBuf[26];
-                if (isCntd)
-                {
-                    if (isLast)
-                    {
-                        // we're on the continued packet, so it really counts with the next page
-                        isLast = false;
-                    }
-                    else
-                    {
-                        // whelp, not quite...  gotta account for the continued packet
-                        var pi = packetIndex;
-                        GetPacketLength(pageBuf, ref pi);
-                        isLast = pi == 27 + pageBuf[26];
-                    }
-                }
+                var isLast = IsLastCompletePacket(pageBuf, packetIndex, isCntd);
 
-                // forth, if it is the last one, process continuations or flags & granulePos
-                var isEos = false;
-                long? granulePos = null;
-                if (isLast)
+                // forth, if the packet continues onto the next page(s), read the rest of it
+                if (!isLast && isCntd && packetIndex == 27 + pageBuf[26])
                 {
-                    granulePos = BitConverter.ToInt64(pageBuf, 6);
-
-                    // fifth, set flags from the end page
-                    if (((PageFlags)pageBuf[5] & PageFlags.EndOfStream) != 0 || (_isEndOfStream && _pageQueue.Count == 0))
-                    {
-                        isEos = true;
-                    }
-                }
-                else
-                {
+                    // the granule position and EOS flag come from the page the packet ENDS on
+                    isLast = true;
                     while (isCntd && packetIndex == 27 + pageBuf[26])
                     {
                         if (ReadNextPage(out pageBuf, out isResync, out dataStart, out packetIndex, out isCont, out isCntd) && !isResync && isCont)
@@ -248,8 +223,23 @@ namespace NVorbis.Ogg
                         else
                         {
                             // just use what data we can...
+                            isLast = false;
                             break;
                         }
+                    }
+                    isLast = isLast && IsLastCompletePacket(pageBuf, packetIndex, isCntd);
+                }
+
+                // fifth, if it is the last one, take the end page's granulePos and flags
+                var isEos = false;
+                long? granulePos = null;
+                if (isLast)
+                {
+                    granulePos = BitConverter.ToInt64(pageBuf, 6);
+
+                    if (((PageFlags)pageBuf[5] & PageFlags.EndOfStream) != 0 || (_isEndOfStream && _pageQueue.Count == 0))
+                    {
+                        isEos = true;
                     }
                 }
 
@@ -294,6 +284,17 @@ namespace NVorbis.Ogg
             isContinuation = ((PageFlags)pageBuf[5] & PageFlags.ContinuesPacket) != 0;
             isContinued = pageBuf[26 + pageBuf[26]] == 255;
             return true;
+        }
+
+        // Whether the packet that ends at packetIndex is the last one to COMPLETE on this page, so the page's
+        // granule position is its end. On a continued page that is the packet before the continued one.
+        private bool IsLastCompletePacket(byte[] pageBuf, int packetIndex, bool isContinued)
+        {
+            var end = 27 + pageBuf[26];
+            if (packetIndex == end) return !isContinued;
+            if (!isContinued) return false;
+            GetPacketLength(pageBuf, ref packetIndex);
+            return packetIndex == end;
         }
 
         private int GetPacketLength(byte[] pageBuf, ref int packetIndex)
