@@ -222,6 +222,52 @@ namespace NVorbis.Tests
             Assert.True(last.IsEndOfStream);
         }
 
+        // A damaged page whose segment table claims more body than it has swallows the real pages after it;
+        // its CRC fails and the swallowed bytes are queued for the resync scan. A second candidate failing
+        // while that queue was still non-empty built the merged queue but never stored it and rewound the old
+        // one to its start, so the scan replayed the same bytes forever: the seekable reader hung. Pages whose
+        // header lies in the queued bytes are still lost (their body is read from the stream, not the queue),
+        // so this asserts only that the reader ends and delivers the pages after the swallowed region, once.
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void DamagedPageSwallowingRealPages_ReaderTerminatesAndResumesAfterThem(bool seekable)
+        {
+            var pages = new System.Collections.Generic.List<byte[]>
+            {
+                BuildOggPageWithLacing(0x2715, 0, 0L, isContinued: false, isBOS: true, new byte[] { 1 }, new byte[] { 0xA0 }),
+                BuildOggPageWithLacing(0x2715, 1, 1L, isContinued: false, isBOS: false, new byte[] { 200 }, new byte[0]),
+            };
+            for (var i = 0; i < 12; i++)
+                pages.Add(BuildOggPageWithLacing(0x2715, 2 + i, 10L + i, isContinued: false, isBOS: false, new byte[] { 3 }, new byte[] { (byte)(0xB0 + i), 0, 0 }));
+
+            var ms = new MemoryStream();
+            foreach (var p in pages) ms.Write(p, 0, p.Length);
+            ms.Position = 0;
+
+            var read = System.Threading.Tasks.Task.Run(() =>
+            {
+                using var cr = new ContainerReader(seekable ? ms : new ForwardOnlyStream(ms), closeOnDispose: true);
+                Assert.True(cr.TryInit());
+                var provider = cr.GetStreams()[0];
+                var got = new System.Collections.Generic.List<int>();
+                NVorbis.Contracts.IPacket pk;
+                while (got.Count < 100 && (pk = provider.GetNextPacket()) != null)
+                {
+                    got.Add((int)pk.ReadBits(8));
+                    pk.Done();
+                }
+                return got;
+            });
+            Assert.True(read.Wait(TimeSpan.FromSeconds(10)), "the reader did not finish: the resync scan is looping");
+
+            var first = read.Result;
+            Assert.Equal(0xA0, first[0]);
+            Assert.Equal(first.Count, new System.Collections.Generic.HashSet<int>(first).Count);
+            Assert.Contains(0xBA, first);
+            Assert.Contains(0xBB, first);
+        }
+
         // AUDIT finding 9: ForwardOnlyPacketProvider.GetPacket() handled "this page carried only the partial
         // tail of the packet I am skipping, so try the next page" with `return GetPacket()` -- one stack frame
         // per such page. A stream built out of them overflowed the stack, which kills the process and cannot

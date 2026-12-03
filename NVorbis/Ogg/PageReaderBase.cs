@@ -44,12 +44,6 @@ namespace NVorbis.Ogg
         /// </summary>
         virtual protected byte[] GetPageBuffer(int pageLength) => new byte[pageLength];
 
-        /// <summary>
-        /// Whether <see cref="GetPageBuffer(int)"/> returns a reused buffer, so the paths that must keep a page's
-        /// bytes past this call (the CRC-failure resync queue) take a copy.
-        /// </summary>
-        virtual protected bool ReusesPageBuffer => false;
-
         private bool VerifyPage(byte[] headerBuf, int index, int cnt, out byte[] pageBuf, out int pageLength, out int bytesRead)
         {
             var segCnt = headerBuf[index + 26];
@@ -110,21 +104,19 @@ namespace NVorbis.Ogg
             return false;
         }
 
-        private void EnqueueData(byte[] buf, int count)
+        // Appends buf[index, index + count) to the queue. Always a copy: the caller's buffer may be the reused
+        // page buffer, and on a short read the bytes are at index, not at the end of the array.
+        private void EnqueueData(byte[] buf, int index, int count)
         {
-            if (_overflowBuf != null)
+            var queued = _overflowBuf == null ? 0 : _overflowBuf.Length - _overflowBufIndex;
+            var newBuf = new byte[queued + count];
+            if (queued > 0)
             {
-                var newBuf = new byte[_overflowBuf.Length - _overflowBufIndex + count];
-                Buffer.BlockCopy(_overflowBuf, _overflowBufIndex, newBuf, 0, newBuf.Length - count);
-                var index = buf.Length - count;
-                Buffer.BlockCopy(buf, index, newBuf, newBuf.Length - count, count);
-                _overflowBufIndex = 0;
+                Buffer.BlockCopy(_overflowBuf, _overflowBufIndex, newBuf, 0, queued);
             }
-            else
-            {
-                _overflowBuf = buf;
-                _overflowBufIndex = buf.Length - count;
-            }
+            Buffer.BlockCopy(buf, index, newBuf, queued, count);
+            _overflowBuf = newBuf;
+            _overflowBufIndex = 0;
         }
 
         private void ClearEnqueuedData(int count)
@@ -295,15 +287,8 @@ namespace NVorbis.Ogg
                         {
                             // Read-ahead bytes of a CRC-failed page are queued, not discarded, so a later
                             // scan can consume them without re-reading the stream (impossible on non-seekable).
-                            // The queue holds the array, so a page from a reused buffer must be copied here:
-                            // the next page read would overwrite the bytes under the queued reference.
-                            if (ReusesPageBuffer)
-                            {
-                                var copy = new byte[bytesRead];
-                                Buffer.BlockCopy(pageBuf, pageLength - bytesRead, copy, 0, bytesRead);
-                                pageBuf = copy;
-                            }
-                            EnqueueData(pageBuf, bytesRead);
+                            // The body was read in right after the header, however many bytes arrived.
+                            EnqueueData(pageBuf, 27 + pageBuf[26], bytesRead);
                         }
                     }
                     WasteBits += 8;

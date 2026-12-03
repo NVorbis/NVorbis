@@ -102,8 +102,6 @@ namespace NVorbis.Ogg
             }
         }
 
-        protected override bool ReusesPageBuffer => true;
-
         protected override byte[] GetPageBuffer(int pageLength)
         {
             // The current page's bytes are about to be overwritten, so its packet slices are gone.
