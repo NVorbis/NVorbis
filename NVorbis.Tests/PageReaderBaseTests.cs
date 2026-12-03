@@ -485,7 +485,8 @@ namespace NVorbis.Tests
             foreach (var c in chunks) ms.Write(c, 0, c.Length);
             ms.Position = 0;
 
-            var read = System.Threading.Tasks.Task.Run(() =>
+            // own thread, not the pool: a starved pool on a small CI runner tripped the watchdog with no loop
+            var read = System.Threading.Tasks.Task.Factory.StartNew(() =>
             {
                 using var cr = new ContainerReader(seekable ? ms : new ForwardOnlyStream(ms), closeOnDispose: true);
                 var got = new System.Collections.Generic.List<int>();
@@ -510,8 +511,8 @@ namespace NVorbis.Tests
                     Assert.True(System.Linq.Enumerable.SequenceEqual(got, again), $"re-read from the recorded offsets: [{string.Join(",", got)}] then [{string.Join(",", again)}]");
                 }
                 return got;
-            });
-            Assert.True(read.Wait(TimeSpan.FromSeconds(10)), "the reader did not finish: the resync scan is looping");
+            }, System.Threading.Tasks.TaskCreationOptions.LongRunning);
+            Assert.True(read.Wait(TimeSpan.FromSeconds(30)), "the reader did not finish: the resync scan is looping");
             return read.Result;
         }
 

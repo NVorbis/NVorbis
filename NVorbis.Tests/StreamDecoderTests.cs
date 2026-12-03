@@ -325,8 +325,8 @@ namespace NVorbis.Tests
             using (containerReader)
             {
                 var decoder = new StreamDecoder(provider);
-                var expected = TimeSpan.FromSeconds((double)decoder.TotalFrames / decoder.SampleRate);
-                Assert.Equal(expected, decoder.TotalTime);
+                // tick precision on every runtime (.NET Framework's FromSeconds would round to milliseconds)
+                Assert.Equal((double)decoder.TotalFrames / decoder.SampleRate, decoder.TotalTime.TotalSeconds, 6);
             }
         }
 
