@@ -578,11 +578,10 @@ namespace NVorbis.Tests
             Assert.Equal(-1, book.DecodeScalar(new ByteArrayPacket(new byte[] { 0b11 })));
         }
 
-        // ── Codebook.InitLookupTable's value bounds (audit finding 11: non-finite audio) ─────
+        // ── Codebook.InitLookupTable's value bounds (audit finding 11) ─────
 
-        // The Vorbis 32-bit float encoding (spec §8.4): sign(1) | exponent(11, biased 788) | mantissa(21),
-        // value = mantissa * 2^power. power 128 is float infinity, 127 the largest finite value the field can
-        // name, and mantissa 0 at power 128 gives 0 * infinity = NaN.
+        // The Vorbis 32-bit float encoding (spec §9.2.2): sign(1) | exponent(10, biased 788) | mantissa(21),
+        // value = mantissa * 2^power, with power clamped to +/-63 as libvorbis does.
         private static uint VorbisFloat(int power, uint mantissa, bool negative = false) =>
             ((uint)(power + 788) << 21) | mantissa | (negative ? 0x8000_0000u : 0u);
 
@@ -599,38 +598,21 @@ namespace NVorbis.Tests
                 .Write(1, 1)                        // entry 1's multiplicand
                 .ToArray();
 
+        // libvorbis's _float32_unpack (sharedbook.c) clamps the exponent to +/-63, so every bound is finite
+        // and the book builds. Unclamped, power 128 was float infinity and mantissa 0 there gave 0 * Inf = NaN,
+        // which rejected a book libvorbis plays. The one table value is min_value + 1 * delta_value.
         [Theory]
-        [InlineData(128, 0u, 0, 1u)]   // min_value = 0 * 2^128 = NaN
-        [InlineData(128, 1u, 0, 1u)]   // min_value = +Infinity
-        [InlineData(128, 1u, 128, 1u)] // min_value = +Infinity, delta_value = -Infinity
-        public void Codebook_NonFiniteLookupTableBounds_AreRejected(int minPower, uint minMantissa, int deltaPower, uint deltaMantissa)
+        [InlineData(128, 0u, 0, 1u, 1f)]                       // 0 at a large exponent is 0, not NaN
+        [InlineData(128, 1u, 128, 1u, 18446744073709551616f)]  // 2^63 + 2^63
+        [InlineData(127, 1u, -788, 1u, 9223372036854775808f)]  // 2^63 + 2^-63
+        public void Codebook_LookupTableBounds_ClampExponentLikeLibvorbis(int minPower, uint minMantissa, int deltaPower, uint deltaMantissa, float expected)
         {
-            // Every value of the table is min_value + n * delta_value, so a non-finite bound makes the whole
-            // book non-finite and the NaN reaches the output samples, where it survived clipping (the finding)
-            // and most audio backends turn it into a hard fault on every channel.
-            var ex = Assert.Throws<InvalidDataException>(() => new Codebook().Init(
-                new ByteArrayPacket(CodebookWithLookupTable(VorbisFloat(minPower, minMantissa), VorbisFloat(deltaPower, deltaMantissa))),
-                new Factory().CreateHuffman()));
-            Assert.Contains("not finite", ex.Message);
-        }
-
-        [Theory]
-        [InlineData(127, 1u, 127, 1u)] // min_value = delta_value = 2^127: the largest finite the field encodes
-        [InlineData(127, 1u, -788, 1u)] // min_value = 2^127, delta_value = 2^-788 (the smallest the field names)
-        public void Codebook_FiniteLookupTableBounds_AreAccepted(int minPower, uint minMantissa, int deltaPower, uint deltaMantissa)
-        {
-            // The legal boundary: a book at the top of the field's finite range must build, so nobody
-            // re-tightens the guard to a magic exponent. libvorbis's reader has no bound here at all.
             var book = new Codebook();
             book.Init(new ByteArrayPacket(CodebookWithLookupTable(VorbisFloat(minPower, minMantissa), VorbisFloat(deltaPower, deltaMantissa))),
                 new Factory().CreateHuffman());
             var table = (float[])typeof(Codebook).GetField("_lookupTable", BindingFlags.NonPublic | BindingFlags.Instance)!
                             .GetValue(book)!;
-            Assert.Single(table);
-            // Both terms at 2^127 sum to 2^128, which overflows float to +Infinity at the cast, and libvorbis
-            // computes the same sum the same way. That is the half of finding 11 ClipValue owns: the value
-            // reaching the output is clamped into range and reported as clipped.
-            Assert.True(float.IsFinite(table[0]) || float.IsInfinity(table[0]));
+            Assert.Equal(expected, Assert.Single(table));
         }
 
         // ── Floor1 / Residue0 setup guards ─────────────────────────────────────────

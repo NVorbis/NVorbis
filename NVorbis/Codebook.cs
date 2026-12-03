@@ -265,16 +265,6 @@ namespace NVorbis
 
             var minValue = Utils.ConvertFromVorbisFloat32((uint)packet.ReadBits(32));
             var deltaValue = Utils.ConvertFromVorbisFloat32((uint)packet.ReadBits(32));
-            // The 11-bit biased exponent of the Vorbis float encoding reaches 2^1259 and its mantissa can be
-            // zero, so a header can name +/-Infinity and NaN here. Reject at setup: every value of the table
-            // is minValue + n * deltaValue, so a non-finite bound makes the whole book non-finite and the
-            // NaN lands in the audio (AUDIT finding 11; ClipValue clamps it on the way out, this refuses
-            // the book that cannot produce sound). 2^127, the largest finite value the field encodes, is
-            // accepted. IsNaN || IsInfinity, not float.IsFinite: the library still builds for netstandard2.0.
-            if (float.IsNaN(minValue) || float.IsInfinity(minValue) || float.IsNaN(deltaValue) || float.IsInfinity(deltaValue))
-            {
-                throw new InvalidDataException("Codebook lookup table bounds are not finite!");
-            }
             var valueBits = (int)packet.ReadBits(4) + 1;
             var sequence_p = packet.ReadBit();
 
