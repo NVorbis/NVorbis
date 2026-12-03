@@ -166,6 +166,8 @@ namespace NVorbis.Tests
 
             fake.SetCurrent(new Page { Offset = 20, SequenceNumber = 9, GranulePosition = 500 }); // resync
             spr.AddPage();
+            // granule 500 is the END of page 1, so its sample is on the next page
+            fake.Pending.Enqueue(new Page { Offset = 30, SequenceNumber = 10, GranulePosition = 900 });
 
             var result = spr.FindPage(500);
 
@@ -174,18 +176,32 @@ namespace NVorbis.Tests
         }
 
         // ── FindPage: exact granule match on last known page ────────────────────
+        //
+        // A page's granule is the END of its last packet, so the target sample is on the NEXT page: read it
+        // if there is one, else the target is the stream's end and FindPage reports "not found". It used to
+        // answer lastIndex + 1 without reading, an index with no page behind it when the stream had ended.
 
         [Fact]
-        public void FindPage_SameGranuleAsLastPage_ReturnsLastIndexPlusOne()
+        public void FindPage_SameGranuleAsLastPage_ReadsForwardToTheNextPage()
+        {
+            var (spr, fake) = Make();
+
+            fake.SetCurrent(new Page { Offset = 10, SequenceNumber = 1, GranulePosition = 1000 });
+            spr.AddPage();
+            fake.Pending.Enqueue(new Page { Offset = 20, SequenceNumber = 2, GranulePosition = 2000 });
+
+            Assert.Equal(1, spr.FindPage(1000));
+        }
+
+        [Fact]
+        public void FindPage_SameGranuleAsLastPage_NoNextPage_ThrowsArgumentOutOfRange()
         {
             var (spr, fake) = Make();
 
             fake.SetCurrent(new Page { Offset = 10, SequenceNumber = 1, GranulePosition = 1000 });
             spr.AddPage();
 
-            var result = spr.FindPage(1000);
-
-            Assert.Equal(1, result);
+            Assert.Throws<ArgumentOutOfRangeException>(() => spr.FindPage(1000));
         }
 
         // ── FindPage: no pages available at all ─────────────────────────────────

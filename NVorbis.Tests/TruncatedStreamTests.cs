@@ -225,13 +225,36 @@ namespace NVorbis.Tests
             Assert.Equal(total, reader.FramePosition);
         }
 
+        // A cut live recording: no EOS page, and the last page ends on a COMPLETE packet. On a fresh reader
+        // (no TotalFrames, so the page scan is not marked complete) a seek just short of the end reads the
+        // last page; a seek to its exact granule then hit FindPage's "last read page ends on the target"
+        // branch, which answered one page past the last and threw "Could not get found page?!". That
+        // granule is the stream's end, so it must land there and read nothing, as a cold seek does.
+        [Theory]
+        [InlineData("2test.ogg")]
+        [InlineData("issue40test.ogg")]
+        public void StreamEndingOnCompletePacket_SeekNearEndThenToEnd_LandsAtEnd(string file)
+        {
+            var (truncated, pageEndGranules) = TruncateBeforeEosPage(file, endsMidPacket: false);
+            var end = pageEndGranules[pageEndGranules.Length - 1];
+
+            using var reader = new VorbisReader(new MemoryStream(truncated, writable: false), closeOnDispose: false);
+            var buf = new float[reader.Channels * 16];
+            reader.SeekTo(end - 1, SeekOrigin.Begin);
+            reader.SeekTo(end, SeekOrigin.Begin);
+
+            Assert.Equal(end, reader.FramePosition);
+            Assert.Equal(0, reader.ReadSamples(buf, 0, buf.Length));
+            Assert.Equal(end, reader.TotalFrames);
+        }
+
         /// <summary>
         /// The bytes of <paramref name="file"/> up to (not including) its EOS page -- a stream that ends
         /// mid-packet and never says "end of stream" -- plus every kept page's end granule.  Asserts that
         /// the page the cut falls on really does end on an unfinished packet (lacing value 255), so these
         /// tests cannot silently stop testing the bug they were written for.
         /// </summary>
-        private static (byte[] truncated, long[] pageEndGranules) TruncateBeforeEosPage(string file)
+        private static (byte[] truncated, long[] pageEndGranules) TruncateBeforeEosPage(string file, bool endsMidPacket = true)
         {
             var bytes = File.ReadAllBytes(TestFile(file));
             var granules = new List<long>();
@@ -251,8 +274,9 @@ namespace NVorbis.Tests
                     if ((flags & 0x04) != 0)
                     {
                         Assert.True(lastDataPageStart >= 0, "fixture has no data page before the EOS page");
-                        // the last kept page must end on an unfinished packet (lacing value 255)
-                        Assert.Equal(255, bytes[lastDataPageStart + 27 + lastDataPageSegments - 1]);
+                        // the last kept page must end on an unfinished packet (lacing 255), or a complete one (< 255)
+                        var lastLacing = bytes[lastDataPageStart + 27 + lastDataPageSegments - 1];
+                        Assert.Equal(endsMidPacket, lastLacing == 255);
                         var truncated = new byte[pos];
                         Buffer.BlockCopy(bytes, 0, truncated, 0, pos);
                         return (truncated, granules.ToArray());

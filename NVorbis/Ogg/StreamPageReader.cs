@@ -145,20 +145,11 @@ namespace NVorbis.Ogg
                     {
                         pageIndex = FindPageBisection(granulePos, FindFirstDataPage(), lastPageIndex, pageGP);
                     }
-                    // unless we're seeking forward, which is merely an excercise in reading forward...
-                    else if (granulePos > pageGP)
-                    {
-                        pageIndex = FindPageForward(lastPageIndex, pageGP, granulePos);
-                    }
-                    // if we're looking at the last page in the stream, there's nowhere else to go
-                    else if (lastPageIndex == _pageOffsets.Count - 1 && HasAllPages)
-                    {
-                        pageIndex = -1;
-                    }
-                    // but of course, it's possible (though highly unlikely) that the last read page ended on the granule we're looking for.
+                    // otherwise read forward. granulePos == pageGP included: a page's granule is the END of its
+                    // last packet, so that sample is on the next page, or nowhere (-1) if there is none.
                     else
                     {
-                        pageIndex = lastPageIndex + 1;
+                        pageIndex = FindPageForward(lastPageIndex, pageGP, granulePos);
                     }
                 }
             }
