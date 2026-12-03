@@ -8,6 +8,9 @@
     <LangVersion>latest</LangVersion>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
+    <!-- net48 loads System.Memory & co. at mismatched versions without these redirects -->
+    <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
+    <GenerateBindingRedirectsOutputType>true</GenerateBindingRedirectsOutputType>
   </PropertyGroup>
 
   <ItemGroup>
@@ -26,6 +29,9 @@
   <ItemGroup Condition="'$(TargetFramework)' == 'net48'">
     <!-- lets the net48 target build without a .NET Framework targeting pack installed -->
     <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+    <!-- the .NET Framework test host asks for System.Memory 4.0.5.0; ship it (plus generated redirects) so the
+         library's older 4.0.1.1 reference resolves -->
+    <PackageReference Include="System.Memory" Version="4.6.3" />
   </ItemGroup>
 
   <ItemGroup>
