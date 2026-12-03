@@ -1022,8 +1022,11 @@ namespace NVorbis
         /// <summary>
         /// Gets the total duration of the decoded stream.
         /// </summary>
-        // double, not float: TimeSpan.FromSeconds has no float overload (BCL constraint, not a hot path).
-        public TimeSpan TotalTime => TimeSpan.FromSeconds((double)TotalFrames / _sampleRate);
+        public TimeSpan TotalTime => FramesToTime(TotalFrames);
+
+        // Not TimeSpan.FromSeconds: on .NET Framework it rounds to whole milliseconds; ticks keep full precision on
+        // every runtime, matching what FromSeconds does on .NET Core 3.0+.
+        private TimeSpan FramesToTime(long frames) => TimeSpan.FromTicks((long)((double)frames / _sampleRate * TimeSpan.TicksPerSecond));
 
         /// <summary>
         /// Gets the total number of frames (samples per channel) in the decoded stream.
@@ -1047,8 +1050,7 @@ namespace NVorbis
         /// </summary>
         public TimeSpan TimePosition
         {
-            // double is BCL-forced here (TimeSpan.FromSeconds), same as TotalTime.
-            get => TimeSpan.FromSeconds((double)_currentPosition / _sampleRate);
+            get => FramesToTime(_currentPosition);
             set => SeekTo(value);
         }
 
