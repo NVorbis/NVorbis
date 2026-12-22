@@ -374,10 +374,16 @@ namespace NVorbis
             // MdctTests.Reverse_NeverWritesOutsideSampleCount + Reverse_MatchesNaiveSpecImdct.
             // The k00_20/v41_21-style names only make sense against the stb_vorbis/libvorbis C
             // reference; don't rename to "clean up" without re-deriving the index math from that reference.
+            //
+            // Negative offsets held in a variable must be passed as IntPtr, not int: Mono's
+            // JIT does not sign-extend the index in Unsafe.Add(ref T, int) on 64-bit
+            // targets, so -N becomes 2^32-N and the ref lands 16 GiB away (SIGSEGV on
+            // Android, see PR #87). Literal offsets are folded at JIT time and are fine.
+            // CoreCLR is unaffected, so tests run there cannot catch a regression: keep the casts.
             void step3_iter0_loop(int n, float[] e, int i_off, int k_off)
             {
                 ref float ee0 = ref Unsafe.Add(ref e[0], i_off);
-                ref float ee2 = ref Unsafe.Add(ref ee0, k_off);
+                ref float ee2 = ref Unsafe.Add(ref ee0, (IntPtr)k_off);
                 ref float aa = ref _a[0];
                 for (int i = n >> 2; i > 0; --i)
                 {
@@ -425,7 +431,7 @@ namespace NVorbis
                 float k00_20, k01_21;
 
                 ref float e0 = ref Unsafe.Add(ref e[0], d0);
-                ref float e2 = ref Unsafe.Add(ref e0, k_off);
+                ref float e2 = ref Unsafe.Add(ref e0, (IntPtr)k_off);
                 ref float aa = ref _a[0];
 
                 for (int i = lim >> 2; i > 0; --i)
@@ -485,7 +491,7 @@ namespace NVorbis
                 float k00, k11;
 
                 ref float ee0 = ref Unsafe.Add(ref e[0], i_off);
-                ref float ee2 = ref Unsafe.Add(ref ee0, k_off);
+                ref float ee2 = ref Unsafe.Add(ref ee0, (IntPtr)k_off);
 
                 for (int i = n; i > 0; --i)
                 {
@@ -517,8 +523,8 @@ namespace NVorbis
                     Unsafe.Add(ref ee2, -6) = k00 * A6 - k11 * A7;
                     Unsafe.Add(ref ee2, -7) = k11 * A6 + k00 * A7;
 
-                    ee0 = ref Unsafe.Add(ref ee0, -k0);
-                    ee2 = ref Unsafe.Add(ref ee2, -k0);
+                    ee0 = ref Unsafe.Add(ref ee0, (IntPtr)(-k0));
+                    ee2 = ref Unsafe.Add(ref ee2, (IntPtr)(-k0));
                 }
             }
 
