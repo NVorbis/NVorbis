@@ -379,7 +379,9 @@ namespace NVorbis
             // JIT does not sign-extend the index in Unsafe.Add(ref T, int) on 64-bit
             // targets, so -N becomes 2^32-N and the ref lands 16 GiB away (SIGSEGV on
             // Android, see PR #87). Literal offsets are folded at JIT time and are fine.
-            // CoreCLR is unaffected, so tests run there cannot catch a regression: keep the casts.
+            // This will not be fixed in .NET 10; apps should upgrade to net11.0-android. Keep the
+            // casts while net10.0-android and older are in use. CoreCLR is unaffected, so tests
+            // run there cannot catch a regression.
             void step3_iter0_loop(int n, float[] e, int i_off, int k_off)
             {
                 ref float ee0 = ref Unsafe.Add(ref e[0], i_off);
