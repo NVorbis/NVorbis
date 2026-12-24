@@ -1,10 +1,12 @@
 ﻿using NVorbis.Contracts;
 using System;
+using System.Numerics;
 
 namespace NVorbis
 {
     class Mode : IMode
     {
+        // struct, not class: looked up on every packet decode, so a value type avoids heap indirection there.
         private struct OverlapInfo
         {
             public int PacketStartIndex;
@@ -38,6 +40,9 @@ namespace NVorbis
             }
             _mapping = mappings[mappingIdx];
 
+            // Vorbis allows adjacent blocks of different sizes and the overlap-add window shape depends on
+            // both neighbors, so precompute all 4 (prevFlag, nextFlag) combinations once here rather than
+            // repeating the trig-heavy CalcWindow per packet. Decode selects via a 2-bit index (see Decode).
             if (_blockFlag)
             {
                 _blockSize = block1Size;
@@ -156,12 +161,23 @@ namespace NVorbis
             {
                 _mapping.DecodePacket(packet, _blockSize, _channels, buffer);
 
+                // ch-outer/i-inner: each channel's block is contiguous, so buffer[ch] hoists out of the
+                // inner loop and the multiply strides linearly. Elementwise multiply is bit-identical
+                // scalar vs SIMD (plain mul, no FMA), so the vector path needs no golden-output caveat.
                 var window = _windows[windowIndex];
-                for (var i = 0; i < _blockSize; i++)
+                var width = Vector<float>.Count;
+                var vecLimit = Vector.IsHardwareAccelerated ? _blockSize - _blockSize % width : 0;
+                for (var ch = 0; ch < _channels; ch++)
                 {
-                    for (var ch = 0; ch < _channels; ch++)
+                    var b = buffer[ch];
+                    var i = 0;
+                    for (; i < vecLimit; i += width)
                     {
-                        buffer[ch][i] *= window[i];
+                        (new Vector<float>(b, i) * new Vector<float>(window, i)).CopyTo(b, i);
+                    }
+                    for (; i < _blockSize; i++)
+                    {
+                        b[i] *= window[i];
                     }
                 }
                 return true;

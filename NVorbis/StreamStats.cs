@@ -1,5 +1,4 @@
 using NVorbis.Contracts;
-using System.Threading;
 
 namespace NVorbis
 {
@@ -7,8 +6,8 @@ namespace NVorbis
     {
         private int _sampleRate;
 
-        // Each slot packs (bits: int hi, samples: int lo) so InstantBitRate reads
-        // a consistent pair with a single Volatile.Read — no lock required.
+        // Each slot packs (bits: int hi, samples: int lo) so a reader gets a consistent pair from a
+        // single 64-bit read -- never (bits from one packet, samples from another).
         private long _packetSlot0;
         private long _packetSlot1;
         private int _packetIndex;
@@ -20,6 +19,13 @@ namespace NVorbis
         private long _wasteBits;
         private int _packetCount;
 
+        // Threading model: AddPacket/ResetStats run on the single decode thread; a monitoring/UI thread
+        // may read the properties below concurrently.  The 64-bit accumulators are plain fields -- on the
+        // 64-bit runtimes NVorbis targets an aligned 8-byte read/write is already atomic, so a reader
+        // never observes a torn value and no lock/Interlocked is needed on the decode hot path.  (On a
+        // 32-bit runtime a reader could catch a half-updated accumulator, but these feed an
+        // already-approximate bitrate where a one-packet skew is harmless.)
+
         private static long Pack(int bits, int samples) => ((long)bits << 32) | (uint)samples;
         private static int UnpackBits(long slot) => (int)(slot >> 32);
         private static int UnpackSamples(long slot) => (int)slot;
@@ -30,6 +36,8 @@ namespace NVorbis
             {
                 var samples = _totalSamples;
                 var bits = _audioBits + _headerBits + _containerBits + _wasteBits;
+                // double, not float: bits is a large accumulated long; float's 24-bit mantissa would lose
+                // precision. Called once per query, not per sample, so the cost is irrelevant.
                 return samples > 0 ? (int)(((double)bits / samples) * _sampleRate) : 0;
             }
         }
@@ -38,8 +46,8 @@ namespace NVorbis
         {
             get
             {
-                var slot0 = Volatile.Read(ref _packetSlot0);
-                var slot1 = Volatile.Read(ref _packetSlot1);
+                var slot0 = _packetSlot0;
+                var slot1 = _packetSlot1;
                 var bits = UnpackBits(slot0) + UnpackBits(slot1);
                 var samples = UnpackSamples(slot0) + UnpackSamples(slot1);
                 return samples > 0 ? (int)(((double)bits / samples) * _sampleRate) : 0;
@@ -58,15 +66,15 @@ namespace NVorbis
 
         public void ResetStats()
         {
-            Volatile.Write(ref _packetSlot0, 0L);
-            Volatile.Write(ref _packetSlot1, 0L);
+            _packetSlot0 = 0L;
+            _packetSlot1 = 0L;
             _packetIndex = 0;
             _packetCount = 0;
-            _audioBits = 0;
-            _totalSamples = 0;
-            _headerBits = 0;
-            _containerBits = 0;
-            _wasteBits = 0;
+            _audioBits = 0L;
+            _totalSamples = 0L;
+            _headerBits = 0L;
+            _containerBits = 0L;
+            _wasteBits = 0L;
         }
 
         internal void SetSampleRate(int sampleRate)
@@ -86,9 +94,9 @@ namespace NVorbis
                 _totalSamples += samples;
                 var slot = Pack(bits + waste, samples);
                 if (_packetIndex == 0)
-                    Volatile.Write(ref _packetSlot0, slot);
+                    _packetSlot0 = slot;
                 else
-                    Volatile.Write(ref _packetSlot1, slot);
+                    _packetSlot1 = slot;
                 _packetCount++;
                 if (++_packetIndex == 2)
                     _packetIndex = 0;

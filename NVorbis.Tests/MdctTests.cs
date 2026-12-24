@@ -117,12 +117,13 @@ namespace NVorbis.Tests
             return y;
         }
 
+        // Kept for reference-decode golden hashes (AUDIT finding 12); not used by MdctTests anymore.
         private static ulong Fnv1aHash(float[] data)
         {
             ulong h = 14695981039346656037UL;
             foreach (var f in data)
             {
-                var bits = (uint)BitConverter.SingleToInt32Bits(f);
+                var bits = BitConverter.ToUInt32(BitConverter.GetBytes(f), 0);
                 for (int s = 0; s < 32; s += 8)
                 {
                     h ^= (bits >> s) & 0xFF;
@@ -136,13 +137,27 @@ namespace NVorbis.Tests
         // self-consistent. Catches the (upstream stb_vorbis) small-block bug where the
         // fixed step-3 iteration 0/1 calls overlap the combined final three FFT stages
         // for n < 256, producing garbage for legal block sizes 64 and 128.
+        //
+        // Covers every legal Vorbis block size (64..8192), replacing the bit-exact golden
+        // hashes that used to sit next to this test (AUDIT finding 2): the hashes pinned
+        // ~4-float-ULP rounding that is not reproducible off the machine that generated
+        // them, while this comparison (max deviation ~2.4e-7 relative, tolerance 5e-5) is
+        // platform-independent by construction.
         [Theory]
         [InlineData(64, 1f)]
         [InlineData(64, 2.5f)]
         [InlineData(128, 1f)]
         [InlineData(128, 2.5f)]
         [InlineData(256, 1f)]
+        [InlineData(256, 2.5f)]
         [InlineData(512, 1f)]
+        [InlineData(512, 2.5f)]
+        [InlineData(1024, 1f)]
+        [InlineData(1024, 2.5f)]
+        [InlineData(2048, 1f)]
+        [InlineData(2048, 2.5f)]
+        [InlineData(4096, 1f)]
+        [InlineData(8192, 1f)]
         public void Reverse_MatchesNaiveSpecImdct(int n, float seed)
         {
             var buf = MakeInput(n, seed);
@@ -161,31 +176,44 @@ namespace NVorbis.Tests
                     $"n={n} seed={seed} j={j}: got {buf[j]}, expected {reference[j]}");
         }
 
-        // Bit-exact golden outputs for every legal Vorbis block size. Pins the exact
-        // arithmetic so refactors (e.g. bounds-check-elimination) can prove they did
-        // not change a single operation. Regenerate only for a deliberate change in
-        // numeric behavior, and only after Reverse_MatchesNaiveSpecImdct passes.
+        // Issue #83: MdctImpl writes its caller's buffer through Unsafe.Add cursors, so the
+        // only memory the transform may touch is the sampleCount samples it was handed. Every
+        // offset derives from n (validated above) — never from stream data — and the scratch
+        // buffer is sized from n. Sentinel elements past sampleCount catch any write outside
+        // the declared range for every legal block size, including the real decode case where
+        // the caller's buffer is the larger of the two block sizes. One shared Mdct walks the
+        // sizes largest-first so the [ThreadStatic] scratch is the oversized, reused one.
         [Theory]
-        [InlineData(64, 1f, 0x653757E457244495UL)]
-        [InlineData(64, 2.5f, 0x2BDC91750253834DUL)]
-        [InlineData(128, 1f, 0xC50C35CC3D91234DUL)]
-        [InlineData(128, 2.5f, 0x3FEB85480BC9C349UL)]
-        [InlineData(256, 1f, 0x0D66048BF0197E7DUL)]
-        [InlineData(256, 2.5f, 0xA7C2DEB9AA81D799UL)]
-        [InlineData(512, 1f, 0x610D7FA5D7541C5DUL)]
-        [InlineData(512, 2.5f, 0x6EDE0495506E2E41UL)]
-        [InlineData(1024, 1f, 0x53437BAC881CD6ADUL)]
-        [InlineData(1024, 2.5f, 0x3FF46FFB2936781DUL)]
-        [InlineData(2048, 1f, 0x5DE665695975AD29UL)]
-        [InlineData(2048, 2.5f, 0xCDE9C2AFBBDC31ADUL)]
-        [InlineData(4096, 1f, 0x7DE27D9924C8BD45UL)]
-        [InlineData(4096, 2.5f, 0xB14DAA6B9C503369UL)]
-        [InlineData(8192, 1f, 0x52373326A0A06E91UL)]
-        [InlineData(8192, 2.5f, 0x98CE711F9CBABD09UL)]
-        public void Reverse_GoldenOutput_BitExact(int n, float seed, ulong expectedHash)
+        [InlineData(64)]
+        [InlineData(128)]
+        [InlineData(256)]
+        [InlineData(512)]
+        [InlineData(1024)]
+        [InlineData(2048)]
+        [InlineData(4096)]
+        [InlineData(8192)]
+        public void Reverse_NeverWritesOutsideSampleCount(int n)
         {
-            var result = RunReverse(n, seed);
-            Assert.Equal(expectedHash, Fnv1aHash(result));
+            const float Sentinel = 12345f;
+            const int Pad = 8; // caller buffer longer than sampleCount, as in StreamDecoder
+
+            var mdct = new Mdct();
+            var grow = MakeInput(8192);
+            mdct.Reverse(grow, 8192); // grow the reused [ThreadStatic] scratch to its largest size first
+
+            var buf = new float[n + Pad];
+            for (int i = 0; i < buf.Length; i++) buf[i] = Sentinel;
+            var input = MakeInput(n);
+            Array.Copy(input, buf, n);
+
+            mdct.Reverse(buf, n);
+
+            for (int i = n; i < buf.Length; i++)
+                Assert.True(buf[i] == Sentinel, $"n={n} wrote past sampleCount at index {i}: {buf[i]}");
+
+            var reference = RunReverse(n);
+            for (int i = 0; i < n; i++)
+                Assert.Equal(reference[i], buf[i]);
         }
 
         [Theory]

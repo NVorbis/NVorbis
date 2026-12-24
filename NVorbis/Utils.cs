@@ -4,6 +4,9 @@ namespace NVorbis
 {
     static class Utils
     {
+        // The largest float below 1.0 (since 31901ca, 2013), so converting to int16 is clean: x * 32768 stays
+        // inside (-32768, 32768) and truncates to -32767..32767, where a full-scale 1.0f would give 32768 and
+        // wrap. (A rounding conversion still needs x * 32767: 0.99999994f * 32768 rounds to 32768.)
         const float ClipThreshold = 0.99999994f;
         static internal int ilog(int x)
         {
@@ -32,15 +35,20 @@ namespace NVorbis
 
         static internal float ClipValue(float value, ref bool clipped)
         {
+            // The lower test is negated so NaN takes it: both NaN > -t and NaN < -t are false, so the
+            // straightforward pair of comparisons let NaN through, and a caller that trusts the documented
+            // [-1, 1] output range (a device write, an Int16 conversion) got NaN, which a corrupt stream can
+            // still produce by driving the decode math to infinity. >=, so -ClipThreshold itself is not clipped.
+            // Same number of comparisons, no allocation (this is per-sample on the render path).
+            if (!(value >= -ClipThreshold))
+            {
+                clipped = true;
+                return -ClipThreshold;
+            }
             if (value > ClipThreshold)
             {
                 clipped = true;
                 return ClipThreshold;
-            }
-            if (value < -ClipThreshold)
-            {
-                clipped = true;
-                return -ClipThreshold;
             }
             return value;
         }
@@ -49,13 +57,13 @@ namespace NVorbis
         {
             // do as much as possible with bit tricks in integer math
             var sign = ((int)bits >> 31);   // sign-extend to the full 32-bits
-            var exponent = (float)((int)((bits & 0x7fe00000) >> 21) - 788);  // grab the exponent, remove the bias
+            var exponent = (int)((bits & 0x7fe00000) >> 21) - 788;  // grab the exponent, remove the bias
             var mantissa = (float)(((bits & 0x1fffff) ^ sign) + (sign & 1));  // grab the mantissa and apply the sign bit.  store as float
 
-            // NB: We could use bit tricks to calc the exponent, but it can't be more than 63 in either direction.
-            //     This creates an issue, since the exponent field allows for a *lot* more than that.
-            //     On the flip side, larger exponent values don't seem to be used by the Vorbis codebooks...
-            //     Either way, we'll play it safe and let the BCL calculate it.
+            // Clamp to +/-63 as libvorbis's _float32_unpack (sharedbook.c) does. The field reaches 2^235 and
+            // 2^-788; unclamped, those overflow or underflow float, and a 0 mantissa at 2^128 gave 0 * Inf = NaN.
+            // Clamped, every result is finite: |value| < 2^21 * 2^63.
+            exponent = Math.Min(Math.Max(exponent, -63), 63);
 
             return mantissa * MathF.Pow(2f, exponent);
         }

@@ -49,5 +49,14 @@ namespace NVorbis.Tests
             // mantissa=1, exponent field=787 → exponent=-1 → 1 * 2^-1 = 0.5
             Assert.Equal(0.5f, Convert(0x62600001u));
         }
+
+        [Theory]
+        [InlineData(0x7FE00001u, 9223372036854775808f)]   // exponent field 1023 → power 235, clamped to 2^63
+        [InlineData(0x00000001u, 1.08420217e-19f)]        // exponent field 0 → power -788, clamped to 2^-63
+        [InlineData(0x7FE00000u, 0f)]                     // mantissa 0 at a huge power is 0, not 0 * Inf = NaN
+        public void ConvertFromVorbisFloat32_ClampsExponentToPlusMinus63LikeLibvorbis(uint bits, float expected)
+        {
+            Assert.Equal(expected, Convert(bits));
+        }
     }
 }

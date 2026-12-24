@@ -40,7 +40,15 @@ namespace NVorbis
             _end = (int)packet.ReadBits(24);
             _partitionSize = (int)packet.ReadBits(24) + 1;
             _classifications = (int)packet.ReadBits(6) + 1;
-            _classBook = codebooks[(int)packet.ReadBits(8)];
+            var classBookIndex = (int)packet.ReadBits(8);
+            // Floor0's rule: a book index past the stream's codebook list is a bad setup header. Without
+            // this the throw happens here on the setup path, and the same index reappears (bookNums below)
+            // from the decode path.
+            if (classBookIndex >= codebooks.Length)
+            {
+                throw new InvalidDataException("Residue0 referenced a codebook that does not exist!");
+            }
+            _classBook = codebooks[classBookIndex];
 
             _cascade = new int[_classifications];
             var acc = 0;
@@ -62,6 +70,10 @@ namespace NVorbis
             for (var i = 0; i < acc; i++)
             {
                 bookNums[i] = (int)packet.ReadBits(8);
+                if (bookNums[i] >= codebooks.Length)
+                {
+                    throw new InvalidDataException("Residue0 referenced a codebook that does not exist!");
+                }
                 if (codebooks[bookNums[i]].MapType == 0) throw new InvalidDataException();
             }
 
@@ -126,9 +138,18 @@ namespace NVorbis
             if (n > 0 && Array.IndexOf(doNotDecodeChannel, false) != -1)
             {
                 var partitionCount = n / _partitionSize;
+                // Truncating, on purpose: a _end that is not a multiple of _partitionSize * class book
+                // dimensions drops the top partial partition (it stays zero), and WriteVectors' `steps`
+                // truncates the same way when partitionSize < dimensions. libvorbis rejects such a setup in
+                // residue0_setup (`end % (parts * partition_size) != 0`); the spec says round down, and
+                // adding the throw rejected 87 of this repo's own fixture tests, so the truncation IS the
+                // reference behavior here (AUDIT finding 18, refuted as originally written).
 
                 var partitionWords = (partitionCount + _classBook.Dimensions - 1) / _classBook.Dimensions;
 
+                // Pooled instead of allocated per packet (hundreds of small allocs/packet on stereo 44kHz).
+                // The ch * partitionWords + entryIdx flattening is a direct consequence: ArrayPool has no
+                // clean 2D/jagged rental, so the old [_channels, partitionWords] 2D array is flattened to 1D.
                 var partWordCache = ArrayPool<int[]>.Shared.Rent(_channels * partitionWords);
                 try
                 {
@@ -189,6 +210,8 @@ namespace NVorbis
         {
             var res = residue[channel];
             var steps = partitionSize / codebook.Dimensions;
+            // Pooled: WriteVectors runs per channel x partition x stage, so a fresh alloc here would be a
+            // per-decoded-packet allocation storm.
             var entryCache = ArrayPool<int>.Shared.Rent(steps);
             try
             {

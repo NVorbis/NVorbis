@@ -67,6 +67,62 @@ namespace NVorbis.Tests
         }
 
         [Fact]
+        public void ReadSamples_NonSeekable_DrainsToSameLengthAsSeekable()
+        {
+            // #4: a forward-only stream must stop draining the final packet at the last page's granule,
+            // exactly like a seekable stream, instead of emitting the last packet's overlap tail past the
+            // stream end.  Forward-only can't query the container length, so the decoder tracks the last
+            // page granule while decoding; the two paths must emit the same number of samples.
+            // issue6test.ogg is end-trimmed: its last packet's overlap tail runs past the final page
+            // granule, so an unclamped forward-only drain emits ~one block more than the seekable path.
+            const string file = "issue6test.ogg";
+
+            long seekableSamples = 0;
+            using (var reader = new VorbisReader(File.OpenRead(TestFile(file)), closeOnDispose: true))
+            {
+                var buf = new float[4096];
+                int n;
+                while ((n = reader.ReadSamples(buf, 0, buf.Length)) > 0) seekableSamples += n;
+            }
+
+            long forwardSamples = 0;
+            using (var reader = OpenNonSeekable(file))
+            {
+                var buf = new float[4096];
+                int n;
+                while ((n = reader.ReadSamples(buf, 0, buf.Length)) > 0) forwardSamples += n;
+            }
+
+            Assert.Equal(seekableSamples, forwardSamples);
+        }
+
+        [Fact]
+        public void ReadSamples_NonSeekable_CleanEos_DrainsToDeclaredTotalFrames()
+        {
+            // #7: a forward-only stream can't query the container for its length, so it clamps the final
+            // drain to the last page granule it tracked while decoding.  On a clean-EOS stream that must
+            // land exactly on the seekable reader's declared TotalFrames -- the forward-only tail stops at
+            // the stated end, not one window block past it (which is what an un-clamped drain emitted).
+            // This pins the absolute end, catching a regression where forward AND seekable drift together.
+            const string file = "issue6test.ogg";
+
+            long declaredFrames;
+            using (var reader = new VorbisReader(File.OpenRead(TestFile(file)), closeOnDispose: true))
+                declaredFrames = reader.TotalFrames;
+
+            long forwardFrames = 0;
+            using (var reader = OpenNonSeekable(file))
+            {
+                var buf = new float[4096];
+                int n;
+                while ((n = reader.ReadSamples(buf, 0, buf.Length)) > 0)
+                    forwardFrames += n / reader.Channels;
+            }
+
+            Assert.Equal(declaredFrames, forwardFrames);
+        }
+
+        [Fact]
         public void SeekTo_NonSeekableStream_ThrowsInvalidOperationException()
         {
             using var reader = OpenNonSeekable("3test.ogg");
@@ -74,11 +130,11 @@ namespace NVorbis.Tests
         }
 
         [Fact]
-        public void TotalSamples_NonSeekableStream_ThrowsNotSupportedException()
+        public void TotalFrames_NonSeekableStream_ThrowsNotSupportedException()
         {
             // ForwardOnlyPacketProvider.GetGranuleCount() is not supported.
             using var reader = OpenNonSeekable("3test.ogg");
-            Assert.Throws<NotSupportedException>(() => _ = reader.TotalSamples);
+            Assert.Throws<NotSupportedException>(() => _ = reader.TotalFrames);
         }
 
         [Fact]

@@ -10,6 +10,7 @@ namespace NVorbis.Ogg
         private readonly List<long> _pageOffsets = new List<long>();
 
         private int _lastSeqNbr;
+        private bool _resyncBeforeEmptyPage;
         private int? _firstDataPageIndex;
         private long _maxGranulePos;
 
@@ -20,8 +21,7 @@ namespace NVorbis.Ogg
         private bool _lastPageIsContinued;
         private int _lastPagePacketCount;
         private int _lastPageOverhead;
-
-        private Memory<byte>[] _cachedPagePackets;
+        private int _lastPageFirstPacketLength;
 
         public Contracts.IPacketProvider PacketProvider { get; private set; }
 
@@ -29,16 +29,33 @@ namespace NVorbis.Ogg
         {
             _reader = pageReader;
 
-            // The packet provider has a reference to us, and we have a reference to it.
-            // The page reader has a reference to us.
-            // The container reader has a _weak_ reference to the packet provider.
-            // The user has a reference to the packet provider.
-            // So long as the user doesn't drop their reference and the page reader doesn't drop us,
-            //  the packet provider will stay alive.
-            // This is important since the container reader only holds a week reference to it.
+            /*
+             * Reference-ownership graph  ( | = strong ref,  : = weak ref ):
+             *
+             *       user            ContainerReader
+             *         |                   :
+             *  strong |                   : weak
+             *         v                   v
+             *       +-----------------------+
+             *       |    PacketProvider     |
+             *       +-----------------------+
+             *            ^        |
+             *     strong |        | strong
+             *            |        v             (mutual)
+             *       +-----------------------+              +------------+
+             *       | StreamPageReader(this)| <--strong--> | PageReader |
+             *       +-----------------------+              +------------+
+             *
+             * The container reaches the provider ONLY through that weak ref, on purpose: once the
+             * user drops the provider, this stream's whole subgraph becomes GC-eligible, so no
+             * explicit "close stream" API is needed. The provider stays alive exactly while the
+             * user holds it AND the page reader still holds us.
+             */
             PacketProvider = new PacketProvider(this, streamSerial);
         }
 
+        // The throws below are defensive invariant checks against malformed-but-CRC-valid streams: CRC only
+        // proves bytes weren't corrupted in transit, not that the encoder produced a spec-valid stream.
         public void AddPage()
         {
             // verify we haven't read all pages
@@ -72,7 +89,7 @@ namespace NVorbis.Ogg
                     HasAllPages = true;
                 }
 
-                if (_reader.IsResync.Value || (_lastSeqNbr != 0 && _lastSeqNbr + 1 != _reader.SequenceNumber))
+                if (_reader.IsResync.Value || _resyncBeforeEmptyPage || (_lastSeqNbr != 0 && _lastSeqNbr + 1 != _reader.SequenceNumber))
                 {
                     // as a practical matter, if the sequence numbers are "wrong", our logical stream is now out of sync
                     // so whether the page header sync was lost or we just got an out of order page / sequence jump, we're counting it as a resync
@@ -84,16 +101,28 @@ namespace NVorbis.Ogg
                 }
 
                 _lastSeqNbr = _reader.SequenceNumber;
+                _resyncBeforeEmptyPage = false;
             }
         }
 
-        public Memory<byte>[] GetPagePackets(int pageIndex)
+        // A page of this stream with no packets: not indexed, but it keeps the sequence count, carries a resync
+        // to the next page, and may be the end-of-stream page.
+        public void AddEmptyPage()
         {
-            if (_cachedPagePackets != null && _lastPageIndex == pageIndex)
+            if (HasAllPages) return;
+            _resyncBeforeEmptyPage |= _reader.IsResync.Value || (_lastSeqNbr != 0 && _lastSeqNbr + 1 != _reader.SequenceNumber);
+            _lastSeqNbr = _reader.SequenceNumber;
+            if ((_reader.PageFlags & PageFlags.EndOfStream) != 0)
             {
-                return _cachedPagePackets;
+                HasAllPages = true;
             }
+        }
 
+        public Memory<byte> GetPagePacket(int pageIndex, int packetIndex)
+        {
+            // No packet cache here: the page reader reuses one page buffer, so a cached slice would go stale
+            // as soon as any other page is read. The page reader itself short-circuits re-reading the page it
+            // is still positioned on, so asking for two packets of the same page reads that page's body once.
             var pageOffset = _pageOffsets[pageIndex];
             if (pageOffset < 0)
             {
@@ -104,12 +133,7 @@ namespace NVorbis.Ogg
             try
             {
                 _reader.ReadPageAt(pageOffset);
-                var packets = _reader.GetPackets();
-                if (pageIndex == _lastPageIndex)
-                {
-                    _cachedPagePackets = packets;
-                }
-                return packets;
+                return _reader.GetPacket(packetIndex);
             }
             finally
             {
@@ -136,20 +160,11 @@ namespace NVorbis.Ogg
                     {
                         pageIndex = FindPageBisection(granulePos, FindFirstDataPage(), lastPageIndex, pageGP);
                     }
-                    // unless we're seeking forward, which is merely an excercise in reading forward...
-                    else if (granulePos > pageGP)
-                    {
-                        pageIndex = FindPageForward(lastPageIndex, pageGP, granulePos);
-                    }
-                    // if we're looking at the last page in the stream, there's nowhere else to go
-                    else if (lastPageIndex == _pageOffsets.Count - 1 && HasAllPages)
-                    {
-                        pageIndex = -1;
-                    }
-                    // but of course, it's possible (though highly unlikely) that the last read page ended on the granule we're looking for.
+                    // otherwise read forward. granulePos == pageGP included: a page's granule is the END of its
+                    // last packet, so that sample is on the next page, or nowhere (-1) if there is none.
                     else
                     {
-                        pageIndex = lastPageIndex + 1;
+                        pageIndex = FindPageForward(lastPageIndex, pageGP, granulePos);
                     }
                 }
             }
@@ -189,11 +204,16 @@ namespace NVorbis.Ogg
                 {
                     if (!GetNextPageGranulePos(out pageGranulePos))
                     {
-                        // if we couldn't get a page because we're EOS, allow finding the last granulePos
-                        if (MaxGranulePosition < granulePos)
-                        {
-                            pageIndex = -1;
-                        }
+                        // Ran out of pages: the loop condition says the last page we saw ends at or before
+                        // `granulePos` and this is the page after it, so `granulePos` is at or past the last
+                        // granule the stream has -- one past its final sample (a page's granule position is
+                        // the END granule of its last completed packet, so the sample AT that granule lives on
+                        // the next page, which does not exist).  Report "not found" and let the caller treat it
+                        // as seeking past the end: the one-past-the-last index this used to hand back names a
+                        // page no one can read, and the packet walk said so with InvalidDataException.  (The
+                        // `MaxGranulePosition < granulePos` guard this replaces only covered the strictly-past
+                        // case, and the caller already handled that one.)
+                        pageIndex = -1;
                         break;
                     }
                 }
@@ -246,6 +266,8 @@ namespace NVorbis.Ogg
             while ((dist = high - low) > 0)
             {
                 // try to find the right page by assumming they are all about the same size
+                // double, not float: dividing two long granule positions. float's 24-bit mantissa loses
+                // precision past ~16M, landing on the wrong page (and corrupting the seek) on large files.
                 var index = low + (int)(dist * ((granulePos - lowGranulePos) / (double)(highGranulePos - lowGranulePos)));
 
                 // go get the actual position of the selected page
@@ -385,15 +407,22 @@ namespace NVorbis.Ogg
             _lastPageIsContinued = isContinued = _reader.IsContinued;
             _lastPagePacketCount = packetCount = _reader.PacketCount;
             _lastPageOverhead = pageOverhead = _reader.PageOverhead;
+            _lastPageFirstPacketLength = _reader.FirstPacketLength;
             _lastPageIndex = pageIndex;
-            // cache packets while the page is already loaded — avoids a second ReadPageAt in GetPagePackets
-            _cachedPagePackets = _reader.GetPackets();
+            // Don't materialize packets here.  ReadPageAt deliberately reads only the page header
+            // (see PageReader.ReadPageAt) so seek walks stay cheap; calling GetPacket() now would
+            // force a full page-body read on every page GetPage touches, including the metadata-only
+            // pages NormalizePacketIndex walks during a seek, which never consume packets.
+            // GetPagePacket materializes lazily on demand (and ReadPageAt short-circuits when the
+            // reader is still positioned on the page, so no body is read twice in the decode path).
         }
 
         public void SetEndOfStream()
         {
             HasAllPages = true;
         }
+
+        public int LastPageFirstPacketLength => _lastPageFirstPacketLength;
 
         public int PageCount => _pageOffsets.Count;
 

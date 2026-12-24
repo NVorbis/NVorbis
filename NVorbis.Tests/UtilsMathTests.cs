@@ -73,12 +73,13 @@ namespace NVorbis.Tests
             Assert.True(clipped);
         }
 
-        [Fact]
-        public void ClipValue_ExactlyAtThreshold_DoesNotClip()
+        [Theory]
+        [InlineData(Threshold)]
+        [InlineData(-Threshold)]   // used to be flagged as clipped though the value came back unchanged
+        public void ClipValue_ExactlyAtThreshold_DoesNotClip(float value)
         {
-            // comparison is strictly greater-than, so the threshold itself passes through
             var clipped = false;
-            Assert.Equal(Threshold, Utils.ClipValue(Threshold, ref clipped));
+            Assert.Equal(value, Utils.ClipValue(value, ref clipped));
             Assert.False(clipped);
         }
 
@@ -88,6 +89,33 @@ namespace NVorbis.Tests
             // flag is sticky across calls (drives HasClipped)
             var clipped = true;
             Utils.ClipValue(0.1f, ref clipped);
+            Assert.True(clipped);
+        }
+
+        // AUDIT finding 11: written as two plain comparisons, ClipValue let NaN through (NaN > -t and
+        // NaN < -t are both false), so a caller trusting the documented [-1, 1] range got NaN. Reachable
+        // from a header: the codebook lookup table's 11-bit biased exponent reaches past float range, and
+        // Inf - Inf is NaN. The lower test is negated now, which catches NaN and reports it as clipped.
+        [Theory]
+        [InlineData(float.NaN)]
+        [InlineData(float.PositiveInfinity)]
+        [InlineData(float.NegativeInfinity)]
+        public void ClipValue_NonFiniteValue_ClampsIntoRangeAndFlags(float value)
+        {
+            var clipped = false;
+            var result = Utils.ClipValue(value, ref clipped);
+            Assert.InRange(result, -Threshold, Threshold);
+            Assert.True(clipped);
+        }
+
+        [Theory]
+        [InlineData(float.MaxValue)]
+        [InlineData(float.MinValue)]
+        public void ClipValue_LargestFiniteValues_ClampToTheThreshold(float value)
+        {
+            // the legal boundary: a finite value of any magnitude still lands exactly on the threshold
+            var clipped = false;
+            Assert.Equal(value > 0 ? Threshold : -Threshold, Utils.ClipValue(value, ref clipped));
             Assert.True(clipped);
         }
     }

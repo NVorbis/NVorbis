@@ -62,11 +62,14 @@ namespace NVorbis
 
                 if (!containerReader.TryInit() || _decoders.Count == 0)
                 {
-                    throw new ArgumentException("Could not load the specified container!", nameof(containerReader));
+                    throw new ArgumentException("Could not load the specified container!", nameof(stream));
                 }
             }
             catch
             {
+                // Clean up on EVERY failure path, not just the expected `false`/throw-from-TryInit one:
+                // when TryInit threw, the local containerReader was previously never disposed, leaking the
+                // underlying stream. Any partial-acquisition failure here must release what it acquired.
                 containerReader.NewStreamCallback = null;
                 containerReader.Dispose();
 
@@ -133,6 +136,8 @@ namespace NVorbis
         /// </summary>
         public void Dispose()
         {
+            // Explicit flag needed for idempotency: _decoders/_containerReader are readonly and non-null
+            // after construction, so a null-check on them can never guard a second Dispose call.
             if (_disposed) return;
             _disposed = true;
 
@@ -210,9 +215,13 @@ namespace NVorbis
         public TimeSpan TotalTime => _streamDecoder.TotalTime;
 
         /// <summary>
-        /// Gets the total number of samples in the decoded stream.
+        /// Gets the total number of frames (samples per channel) in the decoded stream.
         /// </summary>
-        public long TotalSamples => _streamDecoder.TotalSamples;
+        public long TotalFrames => _streamDecoder.TotalFrames;
+
+        /// <inheritdoc/>
+        [Obsolete("Renamed to " + nameof(TotalFrames) + " to disambiguate frames from interleaved samples.")]
+        public long TotalSamples => TotalFrames;
 
         /// <summary>
         /// Gets or sets the current time position of the stream.
@@ -227,15 +236,23 @@ namespace NVorbis
         }
 
         /// <summary>
-        /// Gets or sets the current sample position of the stream.
+        /// Gets or sets the current frame position (samples per channel) of the stream.
         /// </summary>
-        public long SamplePosition
+        public long FramePosition
         {
-            get => _streamDecoder.SamplePosition;
+            get => _streamDecoder.FramePosition;
             set
             {
-                _streamDecoder.SamplePosition = value;
+                _streamDecoder.FramePosition = value;
             }
+        }
+
+        /// <inheritdoc/>
+        [Obsolete("Renamed to " + nameof(FramePosition) + " to disambiguate frames from interleaved samples.")]
+        public long SamplePosition
+        {
+            get => FramePosition;
+            set => FramePosition = value;
         }
 
         /// <summary>
@@ -285,11 +302,14 @@ namespace NVorbis
             var oldDecoder = _streamDecoder;
             if (newDecoder == oldDecoder) return false;
 
-            // carry-through the clipping setting
+            // Carry ClipSamples across: it should behave like a VorbisReader-level setting, not silently
+            // reset on every chained-stream transition.
             newDecoder.ClipSamples = oldDecoder.ClipSamples;
 
             _streamDecoder = newDecoder;
 
+            // Return true only on a format change (channels/sample rate), not merely a stream switch: that
+            // is precisely when a playback pipeline must reconfigure its output device/resampler.
             return newDecoder.Channels != oldDecoder.Channels || newDecoder.SampleRate != oldDecoder.SampleRate;
         }
 
@@ -306,11 +326,11 @@ namespace NVorbis
         /// <summary>
         /// Seeks the stream by the specified sample count.
         /// </summary>
-        /// <param name="samplePosition">The relative sample position to seek to.</param>
+        /// <param name="framePosition">The relative frame position (samples per channel) to seek to.</param>
         /// <param name="seekOrigin">The reference point used to obtain the new position.</param>
-        public void SeekTo(long samplePosition, SeekOrigin seekOrigin = SeekOrigin.Begin)
+        public void SeekTo(long framePosition, SeekOrigin seekOrigin = SeekOrigin.Begin)
         {
-            _streamDecoder.SeekTo(samplePosition, seekOrigin);
+            _streamDecoder.SeekTo(framePosition, seekOrigin);
         }
 
         /// <summary>
@@ -332,7 +352,12 @@ namespace NVorbis
         /// </remarks>
         public int ReadSamples(float[] buffer, int offset, int count)
         {
-            // don't allow non-aligned reads (always on a full sample boundary!)
+            // Align the count down to a whole number of frames.  StreamDecoder.Read already ignores a
+            // sub-channel remainder for *decoding*, so this doesn't change the samples returned -- but the
+            // alignment also keeps a count that overshoots the buffer by fewer than Channels floats (an
+            // unaligned request reaching just past the end) from throwing in the Span constructor: it aligns
+            // down to a valid length and returns a short read, as 0.10.x did.  Guard count > 0 so a zero,
+            // negative, or fully-aligned-away request returns 0 rather than throwing.
             count -= count % _streamDecoder.Channels;
             if (count > 0)
             {

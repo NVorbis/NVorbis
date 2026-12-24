@@ -6,6 +6,13 @@ using System.IO;
 namespace NVorbis
 {
     // Packed LSP values on dB amplittude and Bark frequency scale.  Virtually unused (libvorbis did not use past beta 4).  Probably untested.
+    //
+    // Confirmed untested against real streams (AUDIT finding 20): libvorbis stopped emitting floor0 before
+    // 1.0, none of the shipped .ogg fixtures uses it (floor1 serves all of them) and Floor0Tests drives
+    // single methods by reflection with hand-set fields, so no test runs Init against a real setup header.
+    // Kept because the spec defines it and a decoder may be complete -- but a refactor of this file has no
+    // safety net, and the setup-stage guards the floor1 / residue path got (AUDIT 6c) deliberately do not
+    // cover it: Floor0 has the same unchecked codebook-index gaps and nothing can prove a fix to them.
     class Floor0 : IFloor
     {
         class Data : IFloorData
@@ -24,6 +31,11 @@ namespace NVorbis
         int _bookBits;
         Dictionary<int, float[]> _wMap;
         Dictionary<int, int[]> _barkMaps;
+
+        // One reusable Data per channel (same scheme as Floor1._dataPool): Unpack is called at most once per
+        // channel per packet, so a channel-indexed pool removes the per-packet Data + float[order + 1].
+        // Reset on reuse (see Unpack).
+        Data[] _channelData;
 
         public void Init(IPacket packet, int channels, int block0Size, int block1Size, ICodebook[] codebooks)
         {
@@ -51,6 +63,8 @@ namespace NVorbis
             }
             _bookBits = Utils.ilog(_books.Length);
 
+            // Precompute the transcendental-heavy Bark/window-delta curves once per block size (only ever
+            // 2 keys) here in Init, rather than resynthesizing them on every Apply call.
             _barkMaps = new Dictionary<int, int[]>
             {
                 [block0Size] = SynthesizeBarkCurve(block0Size / 2),
@@ -62,6 +76,12 @@ namespace NVorbis
                 [block0Size] = SynthesizeWDelMap(block0Size / 2),
                 [block1Size] = SynthesizeWDelMap(block1Size / 2)
             };
+
+            _channelData = new Data[channels];
+            for (var i = 0; i < channels; i++)
+            {
+                _channelData[i] = new Data { Coeff = new float[_order + 1] };
+            }
         }
 
         int[] SynthesizeBarkCurve(int n)
@@ -97,10 +117,12 @@ namespace NVorbis
 
         public IFloorData Unpack(IPacket packet, int blockSize, int channel)
         {
-            var data = new Data
-            {
-                Coeff = new float[_order + 1],
-            };
+            // Reuse this channel's pooled Data. Coeff is only read when Amp > 0, and that path clears and
+            // rewrites it below, so a reused Coeff array needs no resetting here.
+            var data = _channelData[channel];
+            data.Amp = 0f;
+            data.ForceEnergy = false;
+            data.ForceNoEnergy = false;
 
             data.Amp = packet.ReadBits(_ampBits);
             if (data.Amp > 0f)

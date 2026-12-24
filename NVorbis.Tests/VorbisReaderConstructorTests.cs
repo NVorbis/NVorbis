@@ -36,10 +36,17 @@ namespace NVorbis.Tests
         {
             public bool CanSeek => false;
             public int StreamSerial => 1;
+            public int CurrentPage => 0;
+            public int CurrentPacket => 0;
             public Contracts.IPacket GetNextPacket() => null;
             public Contracts.IPacket PeekNextPacket() => null;
             public long SeekTo(long granulePos, int preRoll, Contracts.GetPacketGranuleCount getPacketGranuleCount) => 0;
+            public long PeekTo(long granulePos, int preRoll, Contracts.GetPacketGranuleCount getPacketGranuleCount) => 0;
+            public void SeekTo(int pageIndex, int packetIndex) { }
+            public long PeekTo(int pageIndex, int packetIndex, Contracts.GetPacketGranuleCount getPacketGranuleCount) => 0;
+            public void SetContentStart(int pageIndex, int packetIndex) { }
             public long GetGranuleCount() => 0;
+            public Func<Contracts.GranuleDiscrepancy, Contracts.GranuleDiscrepancyResolution?> GranuleDiscrepancyHandler { get; set; }
         }
 
         // Minimal Contracts.IStreamDecoder spy that only tracks whether Dispose() was called.
@@ -53,15 +60,19 @@ namespace NVorbis.Tests
             public int LowerBitrate => 0;
             public Contracts.ITagData Tags => null;
             public TimeSpan TotalTime => TimeSpan.Zero;
+            public long TotalFrames => 0;
+            [Obsolete]
             public long TotalSamples => 0;
             public TimeSpan TimePosition { get; set; }
+            public long FramePosition { get; set; }
+            [Obsolete]
             public long SamplePosition { get; set; }
             public bool ClipSamples { get; set; }
             public bool HasClipped => false;
             public bool IsEndOfStream => false;
             public Contracts.IStreamStats Stats => null;
             public void SeekTo(TimeSpan timePosition, SeekOrigin seekOrigin = SeekOrigin.Begin) { }
-            public void SeekTo(long samplePosition, SeekOrigin seekOrigin = SeekOrigin.Begin) { }
+            public void SeekTo(long framePosition, SeekOrigin seekOrigin = SeekOrigin.Begin) { }
             public int Read(Span<float> buffer) => 0;
             [Obsolete]
             public int Read(Span<float> buffer, int offset, int count) => 0;

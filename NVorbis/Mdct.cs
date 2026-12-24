@@ -19,6 +19,13 @@ namespace NVorbis
         // stream without taking a lock or hashing on the per-packet path.
         MdctImpl _impl0, _impl1;
 
+        // Defense-in-depth / documented contract for any caller. The primary guard is StreamDecoder's
+        // header-level block-size rejection, which catches malformed input at parse time rather than
+        // surfacing it mid-decode deep in this call stack; keep both.
+        //
+        // The checks below are what make the ref arithmetic in MdctImpl memory-safe: n picks every
+        // offset in the transform, and the caller's buffer must be at least n long (longer is fine —
+        // the transform never writes past n, see the bounds note in MdctImpl).
         public void Reverse(float[] samples, int sampleCount)
         {
             if (samples == null) throw new ArgumentNullException(nameof(samples));
@@ -356,12 +363,29 @@ namespace NVorbis
 
             // The step3 helpers use ref arithmetic instead of array indexing: the
             // decreasing computed indices defeat the JIT's bounds-check elimination,
-            // and these loops dominate the transform's cost. Offsets are provably
-            // in-range for any legal block size (see the golden-output tests).
+            // and these loops dominate the transform's cost. Bounds safety (issue #83):
+            // every offset here and in CalcReverse is a function of the transform size n
+            // only — never of stream data — and n is restricted to a power of two in 64..8192
+            // (public guard in Reverse, plus StreamDecoder's header check). For every such n,
+            // all cursors stay inside the arrays they were taken from: buffer [0, n), the
+            // reused scratch [0, n/2), and the _a/_b/_c/_bitrev tables within their own lengths.
+            // Checked exhaustively for every legal n by replaying each cursor's integer index math in a
+            // script (issue #83; not kept in the repo), and guarded by the tests
+            // MdctTests.Reverse_NeverWritesOutsideSampleCount + Reverse_MatchesNaiveSpecImdct.
+            // The k00_20/v41_21-style names only make sense against the stb_vorbis/libvorbis C
+            // reference; don't rename to "clean up" without re-deriving the index math from that reference.
+            //
+            // Negative offsets held in a variable must be passed as IntPtr, not int: Mono's
+            // JIT does not sign-extend the index in Unsafe.Add(ref T, int) on 64-bit
+            // targets, so -N becomes 2^32-N and the ref lands 16 GiB away (SIGSEGV on
+            // Android, see PR #87). Literal offsets are folded at JIT time and are fine.
+            // This will not be fixed in .NET 10; apps should upgrade to net11.0-android. Keep the
+            // casts while net10.0-android and older are in use. CoreCLR is unaffected, so tests
+            // run there cannot catch a regression.
             void step3_iter0_loop(int n, float[] e, int i_off, int k_off)
             {
                 ref float ee0 = ref Unsafe.Add(ref e[0], i_off);
-                ref float ee2 = ref Unsafe.Add(ref ee0, k_off);
+                ref float ee2 = ref Unsafe.Add(ref ee0, (IntPtr)k_off);
                 ref float aa = ref _a[0];
                 for (int i = n >> 2; i > 0; --i)
                 {
@@ -409,7 +433,7 @@ namespace NVorbis
                 float k00_20, k01_21;
 
                 ref float e0 = ref Unsafe.Add(ref e[0], d0);
-                ref float e2 = ref Unsafe.Add(ref e0, k_off);
+                ref float e2 = ref Unsafe.Add(ref e0, (IntPtr)k_off);
                 ref float aa = ref _a[0];
 
                 for (int i = lim >> 2; i > 0; --i)
@@ -469,7 +493,7 @@ namespace NVorbis
                 float k00, k11;
 
                 ref float ee0 = ref Unsafe.Add(ref e[0], i_off);
-                ref float ee2 = ref Unsafe.Add(ref ee0, k_off);
+                ref float ee2 = ref Unsafe.Add(ref ee0, (IntPtr)k_off);
 
                 for (int i = n; i > 0; --i)
                 {
@@ -501,8 +525,8 @@ namespace NVorbis
                     Unsafe.Add(ref ee2, -6) = k00 * A6 - k11 * A7;
                     Unsafe.Add(ref ee2, -7) = k11 * A6 + k00 * A7;
 
-                    ee0 = ref Unsafe.Add(ref ee0, -k0);
-                    ee2 = ref Unsafe.Add(ref ee2, -k0);
+                    ee0 = ref Unsafe.Add(ref ee0, (IntPtr)(-k0));
+                    ee2 = ref Unsafe.Add(ref ee2, (IntPtr)(-k0));
                 }
             }
 

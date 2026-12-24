@@ -1,3 +1,4 @@
+using NVorbis.Ogg;
 using System;
 using System.IO;
 using Xunit;
@@ -29,11 +30,11 @@ namespace NVorbis.Tests
         }
 
         [Fact]
-        public void TotalSamples_AfterDispose_ThrowsObjectDisposedException()
+        public void TotalFrames_AfterDispose_ThrowsObjectDisposedException()
         {
             var reader = new VorbisReader(TestFile("3test.ogg"));
             reader.Dispose();
-            Assert.Throws<ObjectDisposedException>(() => _ = reader.TotalSamples);
+            Assert.Throws<ObjectDisposedException>(() => _ = reader.TotalFrames);
         }
 
         [Fact]
@@ -42,6 +43,29 @@ namespace NVorbis.Tests
             var reader = new VorbisReader(TestFile("3test.ogg"));
             reader.Dispose();
             reader.Dispose();
+        }
+
+        // AUDIT finding 10: ContainerReader.Dispose() nulls its page reader, and VorbisReader's
+        // `_containerReader?.ContainerBits ?? 0` stops at the container, so it cannot protect the getters
+        // behind it: polling the container stats on a disposed reader threw NullReferenceException. They
+        // report 0 now -- the same answer VorbisReader already gave when it had no container at all.
+        [Fact]
+        public void ContainerStats_AfterDispose_ReturnZero()
+        {
+            var reader = new VorbisReader(TestFile("3test.ogg"));
+            var container = new ContainerReader(File.OpenRead(TestFile("3test.ogg")), closeOnDispose: true);
+            Assert.True(container.TryInit());
+            Assert.True(container.ContainerBits > 0);
+
+            container.Dispose();
+
+            Assert.Equal(0, container.ContainerBits);
+            Assert.Equal(0, container.WasteBits);
+
+            reader.Dispose();
+
+            Assert.Equal(0, reader.ContainerOverheadBits);
+            Assert.Equal(0, reader.ContainerWasteBits);
         }
 
         // ── After EOS ────────────────────────────────────────────────────────
