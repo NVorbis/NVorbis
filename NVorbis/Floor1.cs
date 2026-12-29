@@ -17,10 +17,9 @@ namespace NVorbis
             internal readonly int[] Posts = new int[65];
             internal int PostCount;
 
-            public bool ExecuteChannel => (ForceEnergy || PostCount > 0) && !ForceNoEnergy;
+            public bool ExecuteChannel => ForceEnergy || PostCount > 0;
 
             public bool ForceEnergy { get; set; }
-            public bool ForceNoEnergy { get; set; }
         }
 
         int[] _partitionClass, _classDimensions, _classSubclasses, _xList, _classMasterBookIndex, _hNeigh, _lNeigh, _sortIdx;
@@ -175,7 +174,7 @@ namespace NVorbis
         public IFloorData Unpack(IPacket packet, int blockSize, int channel)
         {
             // Reuse this channel's pooled Data. Reset the fields Mapping mutates during a packet
-            // (PostCount, ForceEnergy, ForceNoEnergy); Posts is overwritten by index up to PostCount.
+            // (PostCount, ForceEnergy); Posts is overwritten by index up to PostCount.
             var data = _dataPool[channel];
             if (data == null)
             {
@@ -185,7 +184,6 @@ namespace NVorbis
             {
                 data.PostCount = 0;
                 data.ForceEnergy = false;
-                data.ForceNoEnergy = false;
                 // A null subclass book leaves its post slot unwritten below; a fresh Data zeroed it, so a
                 // reused one must too or the stale post from the previous packet leaks into the floor curve.
                 Array.Clear(data.Posts, 0, data.Posts.Length);

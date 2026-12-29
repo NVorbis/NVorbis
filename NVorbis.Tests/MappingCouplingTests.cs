@@ -18,7 +18,6 @@ namespace NVorbis.Tests
             public StubFloorData(bool execute) => _execute = execute;
             public bool ExecuteChannel => _execute;
             public bool ForceEnergy { get; set; }
-            public bool ForceNoEnergy { get; set; }
         }
 
         private class StubFloor : IFloor

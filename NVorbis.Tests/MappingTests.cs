@@ -63,9 +63,8 @@ namespace NVorbis.Tests
         {
             private readonly bool _hasEnergy;
             public StubFloorData(bool hasEnergy) => _hasEnergy = hasEnergy;
-            public bool ExecuteChannel => (ForceEnergy || _hasEnergy) && !ForceNoEnergy;
+            public bool ExecuteChannel => ForceEnergy || _hasEnergy;
             public bool ForceEnergy { get; set; }
-            public bool ForceNoEnergy { get; set; }
         }
 
         // reports energy only for the channels it is given
