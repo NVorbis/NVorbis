@@ -1,3 +1,5 @@
+using System;
+using System.Collections.Generic;
 using System.IO;
 using Xunit;
 using NVorbis.Contracts;
@@ -55,6 +57,88 @@ namespace NVorbis.Tests
             Assert.Throws<InvalidDataException>(() =>
                 mapping.Init(packet, channels: 2,
                     floors: new IFloor[0], residues: new IResidue[0], mdct: null));
+        }
+
+        private class StubFloorData : IFloorData
+        {
+            private readonly bool _hasEnergy;
+            public StubFloorData(bool hasEnergy) => _hasEnergy = hasEnergy;
+            public bool ExecuteChannel => (ForceEnergy || _hasEnergy) && !ForceNoEnergy;
+            public bool ForceEnergy { get; set; }
+            public bool ForceNoEnergy { get; set; }
+        }
+
+        // reports energy only for the channels it is given
+        private class StubFloor : IFloor
+        {
+            private readonly int[] _channelsWithEnergy;
+            public StubFloor(params int[] channelsWithEnergy) => _channelsWithEnergy = channelsWithEnergy;
+            public void Init(IPacket packet, int channels, int block0Size, int block1Size, ICodebook[] codebooks) { }
+            public IFloorData Unpack(IPacket packet, int blockSize, int channel) =>
+                new StubFloorData(Array.IndexOf(_channelsWithEnergy, channel) != -1);
+            public void Apply(IFloorData floorData, int blockSize, float[] residue) { }
+        }
+
+        private class RecordingResidue : IResidue
+        {
+            public float[][] Buffer;
+            public bool[] DoNotDecode;
+            public void Init(IPacket packet, int channels, ICodebook[] codebooks) { }
+            public void Decode(IPacket packet, bool[] doNotDecodeChannel, int blockSize, float[][] buffer)
+            {
+                Buffer = (float[][])buffer.Clone();
+                DoNotDecode = (bool[])doNotDecodeChannel.Clone();
+            }
+        }
+
+        private class StubMdct : IMdct
+        {
+            public void Reverse(float[] samples, int sampleCount) { }
+        }
+
+        // packs (value, bitCount) pairs LSB-first, the order Vorbis reads them in
+        private static byte[] Pack(params (int Value, int Bits)[] fields)
+        {
+            var bits = new List<bool>();
+            foreach (var (value, count) in fields)
+            {
+                for (var i = 0; i < count; i++) bits.Add((value >> i & 1) != 0);
+            }
+            var bytes = new byte[(bits.Count + 7) / 8];
+            for (var i = 0; i < bits.Count; i++)
+            {
+                if (bits[i]) bytes[i / 8] |= (byte)(1 << i % 8);
+            }
+            return bytes;
+        }
+
+        [Fact]
+        public void EachSubmapDecodesOnlyItsOwnChannels()
+        {
+            // 4 channels: 0 and 2 are coupled and in submap 0 with silent channel 3; 1 is in submap 1.
+            var header = Pack(
+                (1, 1), (1, 4),                         // two submaps
+                (1, 1), (0, 8), (0, 2), (2, 2),         // one coupling step: magnitude 0, angle 2
+                (0, 2),                                 // reserved
+                (0, 4), (1, 4), (0, 4), (0, 4),         // mux
+                (0, 8), (0, 8), (0, 8),                 // submap 0: floor 0, residue 0
+                (0, 8), (0, 8), (1, 8));                // submap 1: floor 0, residue 1
+            var residues = new[] { new RecordingResidue(), new RecordingResidue() };
+            var mapping = new Mapping();
+            mapping.Init(new ByteArrayPacket(header), 4, new IFloor[] { new StubFloor(0, 1) }, residues, new StubMdct());
+
+            var buffer = new[] { new float[8], new float[8], new float[8], new float[8] };
+            mapping.DecodePacket(null, 8, 4, buffer);
+
+            Assert.Equal(3, residues[0].Buffer.Length);
+            Assert.Same(buffer[0], residues[0].Buffer[0]);
+            Assert.Same(buffer[2], residues[0].Buffer[1]);
+            Assert.Same(buffer[3], residues[0].Buffer[2]);
+            // channel 2 has no energy of its own, but its coupled partner does, so its residue is in the packet
+            Assert.Equal(new[] { false, false, true }, residues[0].DoNotDecode);
+
+            Assert.Same(buffer[1], Assert.Single(residues[1].Buffer));
+            Assert.Equal(new[] { false }, residues[1].DoNotDecode);
         }
     }
 }

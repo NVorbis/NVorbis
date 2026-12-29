@@ -16,7 +16,7 @@ namespace NVorbis.Tests
     /// decode path shows up here, including in code that recycles buffers behind a pool.
     ///
     /// WHY EXACTLY ZERO. ShyRed/NVorbis' fix/no-garbage-per-packet branch measured 0 bytes per warm read on 25
-    /// files, and that is the number this port reaches on all ten fixtures here (per read, per seek, mono, stereo,
+    /// files, and that is the number this port reaches on all the fixtures here (per read, per seek, mono, stereo,
     /// chained, first-page-packed, granule-hole and truncated-tail fixtures alike). Any non-zero result names the
     /// size, so a future laziness is a red test, not a code comment.
     /// </summary>
@@ -35,6 +35,8 @@ namespace NVorbis.Tests
         [InlineData("largefirstpage.ogg")]
         [InlineData("pop-2.ogg")]
         [InlineData("resonite6488test.ogg")]
+        [InlineData("silentchannels30.ogg")]
+        [InlineData("surround51.ogg")]
         public void WarmReadsAndWarmSeeks_DoNotAllocate(string file)
         {
             using var reader = new VorbisReader(TestFile(file));

@@ -33,6 +33,12 @@ namespace NVorbis.Tests
     /// trims - do not "fix" the EOS drain to match ffmpeg). Every fixture is compared over the whole
     /// overlap of the two lengths; the last 24 samples of that overlap are the last 24 NVorbis emits on
     /// every fixture except those two and issue28test.ogg, whose count is the container's.
+    ///
+    /// MULTICHANNEL. silentchannels30.ogg and surround51.ogg were made with ffmpeg 8.1.1's libvorbis encoder:
+    /// a different tone plus noise in each channel, with most channels going silent for part of the file.
+    /// Their references were decoded with "-c:a libvorbis" placed before -i, because ffmpeg's own vorbis
+    /// decoder reorders the channels of files with more than two. They are sampled at a fixed step that
+    /// visits every channel.
     /// </summary>
     public class ReferenceDecodeTests
     {
@@ -54,6 +60,8 @@ namespace NVorbis.Tests
         [InlineData("largefirstpage", 48000)]
         [InlineData("pop-2", 826)]
         [InlineData("resonite6488test", 8630031)]
+        [InlineData("silentchannels30", 44100)] // residue type 1: silent channels have no bits in the packet
+        [InlineData("surround51", 44100)]       // two submaps (LFE on its own) and residue type 2
         public void Decode_MatchesLibvorbisAtSampledPoints(string fixture, long expectedFrames)
         {
             var reference = Reference(fixture);
@@ -2013,6 +2021,138 @@ namespace NVorbis.Tests
             (17260061, 3.426941839279607e-05f),
         };
 
+        // silentchannels30.ogg - 3 channel(s); 44100 frames; every 2,203rd interleaved sample (61 points)
+        private static readonly (int Index, float Value)[] Ref_silentchannels30 =
+        {
+            (0, -0.007341648917645216f),
+            (2203, -0.2136097550392151f),
+            (4406, -0.19590409100055695f),
+            (6609, -0.03356856480240822f),
+            (8812, -0.15845173597335815f),
+            (11015, -0.15841753780841827f),
+            (13218, -0.0446760393679142f),
+            (15421, -0.1419486552476883f),
+            (17624, -0.13988688588142395f),
+            (19827, -0.04841439425945282f),
+            (22030, -0.0866803377866745f),
+            (24233, -0.0f),
+            (26436, -0.0939863845705986f),
+            (28639, -0.02807208150625229f),
+            (30842, -0.0f),
+            (33045, -0.10568051785230637f),
+            (35248, 0.0f),
+            (37451, -0.0f),
+            (39654, -0.12606951594352722f),
+            (41857, 0.0f),
+            (44060, -0.0f),
+            (46263, -0.13202351331710815f),
+            (48466, 0.0f),
+            (50669, -0.0f),
+            (52872, -0.144468292593956f),
+            (55075, -0.0f),
+            (57278, 0.04251145198941231f),
+            (59481, -0.1414378583431244f),
+            (61684, -0.0f),
+            (63887, 0.09973174333572388f),
+            (66090, -0.18797321617603302f),
+            (68293, 0.22406920790672302f),
+            (70496, 0.13792148232460022f),
+            (72699, -0.2061677873134613f),
+            (74902, 0.2733556032180786f),
+            (77105, 0.1648646742105484f),
+            (79308, -0.20362094044685364f),
+            (81511, 0.2574912905693054f),
+            (83714, 0.16755510866641998f),
+            (85917, -0.22857666015625f),
+            (88120, 0.243787944316864f),
+            (90323, -0.0f),
+            (92526, -0.241256445646286f),
+            (94729, 0.2304033488035202f),
+            (96932, -0.0f),
+            (99135, -0.25110507011413574f),
+            (101338, 0.0f),
+            (103541, -0.0f),
+            (105744, -0.22728905081748962f),
+            (107947, 0.0f),
+            (110150, -0.0f),
+            (112353, -0.2627220153808594f),
+            (114556, 0.0f),
+            (116759, -0.0f),
+            (118962, -0.24538753926753998f),
+            (121165, 0.0f),
+            (123368, 0.25757041573524475f),
+            (125571, -0.23766890168190002f),
+            (127774, 0.0f),
+            (129977, 0.2237304002046585f),
+            (132180, -0.22899726033210754f),
+        };
+
+        // surround51.ogg - 6 channel(s); 44100 frames; every 4,409th interleaved sample (61 points)
+        private static readonly (int Index, float Value)[] Ref_surround51 =
+        {
+            (0, -0.0026293776463717222f),
+            (4409, -0.3001146912574768f),
+            (8818, 0.0f),
+            (13227, -0.046868033707141876f),
+            (17636, 0.22598949074745178f),
+            (22045, 0.23838075995445251f),
+            (26454, -0.007044658064842224f),
+            (30863, -0.329730749130249f),
+            (35272, -0.0f),
+            (39681, -0.0f),
+            (44090, -0.0f),
+            (48499, 0.23778733611106873f),
+            (52908, -0.023964878171682358f),
+            (57317, -0.283694326877594f),
+            (61726, -0.12153073400259018f),
+            (66135, 0.0f),
+            (70544, -0.0f),
+            (74953, 0.259124219417572f),
+            (79362, 0.0f),
+            (83771, 0.0f),
+            (88180, -0.06673827767372131f),
+            (92589, -0.1259870082139969f),
+            (96998, 0.0f),
+            (101407, 0.24426527321338654f),
+            (105816, -0.0f),
+            (110225, -0.0f),
+            (114634, -0.04612256959080696f),
+            (119043, -0.13768485188484192f),
+            (123452, 0.2484377920627594f),
+            (127861, 0.26314833760261536f),
+            (132270, 0.0010092146694660187f),
+            (136679, -0.30294540524482727f),
+            (141088, -0.0f),
+            (145497, -0.19870638847351074f),
+            (149906, 0.26734575629234314f),
+            (154315, 0.27086585760116577f),
+            (158724, -0.06416675448417664f),
+            (163133, -0.3466796875f),
+            (167542, -0.0f),
+            (171951, -0.0f),
+            (176360, -0.0f),
+            (180769, 0.2499530017375946f),
+            (185178, -0.05133526027202606f),
+            (189587, -0.3112082779407501f),
+            (193996, 0.039221495389938354f),
+            (198405, 0.0f),
+            (202814, -0.0f),
+            (207223, 0.2381819486618042f),
+            (211632, -0.0f),
+            (216041, 0.0f),
+            (220450, 0.07858884334564209f),
+            (224859, -0.2178295999765396f),
+            (229268, 0.0f),
+            (233677, 0.26357442140579224f),
+            (238086, 0.0f),
+            (242495, -0.0f),
+            (246904, 0.12117684632539749f),
+            (251313, -0.21370388567447662f),
+            (255722, 0.25507768988609314f),
+            (260131, 0.22817853093147278f),
+            (264540, 0.0f),
+        };
+
         private static (int Index, float Value)[] Reference(string fixture) => fixture switch
         {
             "1test" => Ref_1test,
@@ -2025,6 +2165,8 @@ namespace NVorbis.Tests
             "largefirstpage" => Ref_largefirstpage,
             "pop-2" => Ref_pop_2,
             "resonite6488test" => Ref_resonite6488test,
+            "silentchannels30" => Ref_silentchannels30,
+            "surround51" => Ref_surround51,
             _ => throw new ArgumentException($"no reference data for {fixture}", nameof(fixture)),
         };
     }

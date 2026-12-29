@@ -62,9 +62,8 @@ namespace NVorbis.Tests
             Set(m, "_couplingMagnitude", new[] { 0 });
             Set(m, "_couplingAngle", new[] { 1 });
             Set(m, "_channelFloor", new IFloor[] { floor, floor });
-            Set(m, "_channelResidue", new IResidue[] { residue, residue });
-            Set(m, "_submapFloor", new IFloor[] { floor });
             Set(m, "_submapResidue", new IResidue[] { residue });
+            Set(m, "_submapChannels", new[] { new[] { 0, 1 } });
             return m;
         }
 
@@ -113,14 +112,14 @@ namespace NVorbis.Tests
         }
 
         [Fact]
-        public void InverseCoupling_SkippedWhenChannelsNotExecuted()
+        public void ChannelsNotExecuted_OutputSilence()
         {
-            // both floor channels report no energy → coupling loop is skipped, raw values remain
+            // both floor channels report no energy → whatever the residue left behind must not be output
             var mag = new float[] { 5, 5 };
             var ang = new float[] { 3, -3 };
             var (m, a) = RunCoupling(mag, ang, execute: false);
-            Assert.Equal(mag, m);
-            Assert.Equal(ang, a);
+            Assert.Equal(new float[2], m);
+            Assert.Equal(new float[2], a);
         }
     }
 }

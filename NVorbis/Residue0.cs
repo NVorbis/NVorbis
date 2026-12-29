@@ -19,7 +19,6 @@ namespace NVorbis
             return ret;
         }
 
-        int _channels;
         int _begin;
         int _end;
         int _partitionSize;
@@ -125,17 +124,26 @@ namespace NVorbis
                     _decodeMap[j][k] = deco;
                 }
             }
-
-            _channels = channels;
         }
 
         virtual public void Decode(IPacket packet, bool[] doNotDecodeChannel, int blockSize, float[][] buffer)
+        {
+            if (Array.IndexOf(doNotDecodeChannel, false) != -1)
+            {
+                DecodeVectors(packet, buffer.Length, doNotDecodeChannel, blockSize, buffer);
+            }
+        }
+
+        // vectorCount is the number of vectors coded in the packet: one per channel, or a single interleaved
+        // one for residue type 2. Vectors flagged in doNotDecodeVector have no bits in the packet at all, so
+        // they must be skipped, not read and discarded (spec 8.6.2). Null means every vector is present.
+        protected void DecodeVectors(IPacket packet, int vectorCount, bool[] doNotDecodeVector, int blockSize, float[][] buffer)
         {
             // this is pretty well stolen directly from libvorbis...  BSD license
             var end = _end < blockSize / 2 ? _end : blockSize / 2;
             var n = end - _begin;
 
-            if (n > 0 && Array.IndexOf(doNotDecodeChannel, false) != -1)
+            if (n > 0)
             {
                 var partitionCount = n / _partitionSize;
                 // Truncating, on purpose: a _end that is not a multiple of _partitionSize * class book
@@ -149,8 +157,8 @@ namespace NVorbis
 
                 // Pooled instead of allocated per packet (hundreds of small allocs/packet on stereo 44kHz).
                 // The ch * partitionWords + entryIdx flattening is a direct consequence: ArrayPool has no
-                // clean 2D/jagged rental, so the old [_channels, partitionWords] 2D array is flattened to 1D.
-                var partWordCache = ArrayPool<int[]>.Shared.Rent(_channels * partitionWords);
+                // clean 2D/jagged rental, so the old [channels, partitionWords] 2D array is flattened to 1D.
+                var partWordCache = ArrayPool<int[]>.Shared.Rent(vectorCount * partitionWords);
                 try
                 {
                     for (var stage = 0; stage < _maxStages; stage++)
@@ -159,8 +167,10 @@ namespace NVorbis
                         {
                             if (stage == 0)
                             {
-                                for (var ch = 0; ch < _channels; ch++)
+                                for (var ch = 0; ch < vectorCount; ch++)
                                 {
+                                    if (doNotDecodeVector != null && doNotDecodeVector[ch]) continue;
+
                                     var idx = _classBook.DecodeScalar(packet);
                                     if (idx >= 0 && idx < _decodeMap.Length)
                                     {
@@ -177,8 +187,10 @@ namespace NVorbis
                             for (var dimensionIdx = 0; partitionIdx < partitionCount && dimensionIdx < _classBook.Dimensions; dimensionIdx++, partitionIdx++)
                             {
                                 var offset = _begin + partitionIdx * _partitionSize;
-                                for (var ch = 0; ch < _channels; ch++)
+                                for (var ch = 0; ch < vectorCount; ch++)
                                 {
+                                    if (doNotDecodeVector != null && doNotDecodeVector[ch]) continue;
+
                                     var idx = partWordCache[ch * partitionWords + entryIdx][dimensionIdx];
                                     if ((_cascade[idx] & (1 << stage)) != 0)
                                     {
