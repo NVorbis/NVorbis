@@ -1,7 +1,6 @@
 using NVorbis;
 using NVorbis.Contracts;
 using System.Collections.Generic;
-using System.Reflection;
 using Xunit;
 
 namespace NVorbis.Tests
@@ -40,11 +39,6 @@ namespace NVorbis.Tests
         }
         private class TestResidue2 : Residue2
         {
-            public TestResidue2(int channels)
-            {
-                typeof(Residue2).GetField("_channels", BindingFlags.NonPublic | BindingFlags.Instance)!
-                                .SetValue(this, channels);
-            }
             public bool Call(ICodebook cb, float[][] res, int channel, int offset, int partitionSize)
                 => WriteVectors(cb, null, res, channel, offset, partitionSize);
         }
@@ -84,7 +78,7 @@ namespace NVorbis.Tests
         {
             var cb = new FakeCodebook(2, 0, 1);
             var res = new[] { new float[2], new float[2] };
-            var bad = new TestResidue2(2).Call(cb, res, 0, 0, 4);
+            var bad = new TestResidue2().Call(cb, res, 0, 0, 4);
 
             Assert.False(bad);
             // value stream cb(0,0),cb(0,1),cb(1,0),cb(1,1) = 0,1,10,11 dealt round-robin by channel
@@ -118,7 +112,7 @@ namespace NVorbis.Tests
         {
             var cb = new FakeCodebook(2);
             var res = new[] { new float[2], new float[2] };
-            Assert.True(new TestResidue2(2).Call(cb, res, 0, 0, 4));
+            Assert.True(new TestResidue2().Call(cb, res, 0, 0, 4));
         }
 
         [Fact]

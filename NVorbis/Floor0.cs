@@ -20,10 +20,9 @@ namespace NVorbis
             internal float[] Coeff;
             internal float Amp;
 
-            public bool ExecuteChannel => (ForceEnergy || Amp > 0f) && !ForceNoEnergy;
+            public bool ExecuteChannel => ForceEnergy || Amp > 0f;
 
             public bool ForceEnergy { get; set; }
-            public bool ForceNoEnergy { get; set; }
         }
 
         int _order, _rate, _bark_map_size, _ampBits, _ampOfs, _ampDiv;
@@ -122,7 +121,6 @@ namespace NVorbis
             var data = _channelData[channel];
             data.Amp = 0f;
             data.ForceEnergy = false;
-            data.ForceNoEnergy = false;
 
             data.Amp = packet.ReadBits(_ampBits);
             if (data.Amp > 0f)

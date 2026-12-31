@@ -270,8 +270,8 @@ namespace NVorbis.Tests
 
         // Floor0 pools one Data per channel (issue #85: the pooled Data + float[order + 1] were a per-packet,
         // per-channel allocation). Reuse is only safe if Unpack puts a reused instance back into the state a
-        // fresh one starts in -- Mapping.DecodePacket sets ForceEnergy/ForceNoEnergy on the instance it was
-        // handed, and those are exactly the fields Unpack must clear. No shipped fixture uses floor0 (AUDIT
+        // fresh one starts in -- Mapping.DecodePacket sets ForceEnergy on the instance it was
+        // handed, and that is exactly the field Unpack must clear. No shipped fixture uses floor0 (AUDIT
         // finding 20), so this is the pin the allocation gate cannot provide for this file.
         [Fact]
         public void Unpack_ReusesOneDataPerChannel_AndResetsTheReusedState()
@@ -285,13 +285,11 @@ namespace NVorbis.Tests
             Assert.True(first.ExecuteChannel);
 
             first.ForceEnergy = true;
-            first.ForceNoEnergy = true;
 
             // Amp = 0 => a fresh Data would report no energy
             var again = floor0.Unpack(new ByteArrayPacket(new BitWriter().Write(0, 6).Write(0, 1).ToArray()), blockSize, 0);
             Assert.Same(first, again);
             Assert.False(again.ForceEnergy);
-            Assert.False(again.ForceNoEnergy);
             Assert.False(again.ExecuteChannel);
         }
 

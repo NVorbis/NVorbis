@@ -9,15 +9,16 @@ namespace NVorbis
         IMdct _mdct;
         int[] _couplingAngle;
         int[] _couplingMagnitude;
-        IFloor[] _submapFloor;
         IResidue[] _submapResidue;
+        int[][] _submapChannels;
         IFloor[] _channelFloor;
-        IResidue[] _channelResidue;
 
-        // Per-packet scratch reused across packets (single-threaded decode). Both are fully overwritten
-        // each DecodePacket before being read, so no reset needed.
+        // Per-packet scratch reused across packets (single-threaded decode). All are fully overwritten
+        // each DecodePacket before being read, so no reset needed. The last two are per submap and hold
+        // only that submap's channels, in channel order.
         IFloorData[] _floorData;
-        bool[] _noExecuteChannel;
+        float[][][] _submapBuffer;
+        bool[][] _submapNoExecute;
 
         public void Init(IPacket packet, int channels, IFloor[] floors, IResidue[] residues, IMdct mdct)
         {
@@ -67,7 +68,7 @@ namespace NVorbis
                 }
             }
 
-            _submapFloor = new IFloor[submapCount];
+            var submapFloor = new IFloor[submapCount];
             _submapResidue = new IResidue[submapCount];
             for (var j = 0; j < submapCount; j++)
             {
@@ -83,16 +84,27 @@ namespace NVorbis
                     throw new System.IO.InvalidDataException("Invalid residue number in mapping header!");
                 }
 
-                _submapFloor[j] = floors[floorNum];
+                submapFloor[j] = floors[floorNum];
                 _submapResidue[j] = residues[residueNum];
             }
 
             _channelFloor = new IFloor[channels];
-            _channelResidue = new IResidue[channels];
+            var submapChannelCount = new int[submapCount];
             for (var c = 0; c < channels; c++)
             {
-                _channelFloor[c] = _submapFloor[mux[c]];
-                _channelResidue[c] = _submapResidue[mux[c]];
+                _channelFloor[c] = submapFloor[mux[c]];
+                ++submapChannelCount[mux[c]];
+            }
+
+            _submapChannels = new int[submapCount][];
+            for (var j = 0; j < submapCount; j++)
+            {
+                _submapChannels[j] = new int[submapChannelCount[j]];
+                var idx = 0;
+                for (var c = 0; c < channels; c++)
+                {
+                    if (mux[c] == j) _submapChannels[j][idx++] = c;
+                }
             }
 
             _mdct = mdct;
@@ -106,14 +118,18 @@ namespace NVorbis
             if (_floorData == null)
             {
                 _floorData = new IFloorData[_channelFloor.Length];
-                _noExecuteChannel = new bool[_channelFloor.Length];
+                _submapBuffer = new float[_submapChannels.Length][][];
+                _submapNoExecute = new bool[_submapChannels.Length][];
+                for (var i = 0; i < _submapChannels.Length; i++)
+                {
+                    _submapBuffer[i] = new float[_submapChannels[i].Length][];
+                    _submapNoExecute[i] = new bool[_submapChannels[i].Length];
+                }
             }
             var floorData = _floorData;
-            var noExecuteChannel = _noExecuteChannel;
             for (var i = 0; i < _channelFloor.Length; i++)
             {
                 floorData[i] = _channelFloor[i].Unpack(packet, blockSize, i);
-                noExecuteChannel[i] = !floorData[i].ExecuteChannel;
 
                 // pre-clear the residue buffers
                 Array.Clear(buffer[i], 0, halfBlockSize);
@@ -130,19 +146,21 @@ namespace NVorbis
                 }
             }
 
-            // decode the submaps into the residue buffer
-            for (var i = 0; i < _submapFloor.Length; i++)
+            // Decode the submaps into the residue buffer. Each submap's residue covers only the channels muxed
+            // to it (spec 4.3.4). The flags are read here, not at floor decode, because the coupling step
+            // above can turn a silent channel back on (spec 4.3.3).
+            for (var i = 0; i < _submapChannels.Length; i++)
             {
-                for (var j = 0; j < _channelFloor.Length; j++)
+                var submapChannels = _submapChannels[i];
+                var submapBuffer = _submapBuffer[i];
+                var noExecuteChannel = _submapNoExecute[i];
+                for (var j = 0; j < submapChannels.Length; j++)
                 {
-                    if (_submapFloor[i] != _channelFloor[j] || _submapResidue[i] != _channelResidue[j])
-                    {
-                        // the submap doesn't match, so this floor doesn't contribute
-                        floorData[j].ForceNoEnergy = true;
-                    }
+                    submapBuffer[j] = buffer[submapChannels[j]];
+                    noExecuteChannel[j] = !floorData[submapChannels[j]].ExecuteChannel;
                 }
 
-                _submapResidue[i].Decode(packet, noExecuteChannel, blockSize, buffer);
+                _submapResidue[i].Decode(packet, noExecuteChannel, blockSize, submapBuffer);
             }
 
             // inverse coupling
@@ -231,8 +249,9 @@ namespace NVorbis
                 }
                 else
                 {
-                    // since we aren't doing the IMDCT, we have to explicitly clear the back half of the block
-                    Array.Clear(buffer[c], halfBlockSize, halfBlockSize);
+                    // Since we aren't doing the IMDCT, we have to explicitly clear the whole block. The front
+                    // half isn't always zero: residue type 2 also writes to the silent channels of its submap.
+                    Array.Clear(buffer[c], 0, blockSize);
                 }
             }
         }
