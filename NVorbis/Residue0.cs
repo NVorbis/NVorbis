@@ -1,6 +1,5 @@
 ﻿using NVorbis.Contracts;
 using System;
-using System.Buffers;
 using System.IO;
 
 namespace NVorbis
@@ -31,6 +30,12 @@ namespace NVorbis
         int[] _cascade;
         int[][] _decodeMap;
 
+        // Per-packet scratch reused across packets (single-threaded decode), grown to the largest size a packet
+        // has needed. Held here rather than rented from ArrayPool.Shared: on .NET Framework that pool is one set
+        // of buckets for the whole process, so a rent on a warm decoder could still allocate when more threads
+        // held a buffer than ever before (#89).
+        int[][] _partWordCache = Array.Empty<int[]>();
+        int[] _entryCache = Array.Empty<int>();
 
         virtual public void Init(IPacket packet, int channels, ICodebook[] codebooks)
         {
@@ -155,65 +160,63 @@ namespace NVorbis
 
                 var partitionWords = (partitionCount + _classBook.Dimensions - 1) / _classBook.Dimensions;
 
-                // Pooled instead of allocated per packet (hundreds of small allocs/packet on stereo 44kHz).
-                // The ch * partitionWords + entryIdx flattening is a direct consequence: ArrayPool has no
-                // clean 2D/jagged rental, so the old [channels, partitionWords] 2D array is flattened to 1D.
-                var partWordCache = ArrayPool<int[]>.Shared.Rent(vectorCount * partitionWords);
-                try
+                // Reused instead of allocated per packet (hundreds of small allocs/packet on stereo 44kHz), and
+                // flattened to [ch * partitionWords + entryIdx] so growing it is a single allocation. No clear
+                // is needed: stage 0 writes every entry that is read.
+                if (_partWordCache.Length < vectorCount * partitionWords)
                 {
-                    for (var stage = 0; stage < _maxStages; stage++)
-                    {
-                        for (int partitionIdx = 0, entryIdx = 0; partitionIdx < partitionCount; entryIdx++)
-                        {
-                            if (stage == 0)
-                            {
-                                for (var ch = 0; ch < vectorCount; ch++)
-                                {
-                                    if (doNotDecodeVector != null && doNotDecodeVector[ch]) continue;
+                    _partWordCache = new int[vectorCount * partitionWords][];
+                }
+                var partWordCache = _partWordCache;
 
-                                    var idx = _classBook.DecodeScalar(packet);
-                                    if (idx >= 0 && idx < _decodeMap.Length)
-                                    {
-                                        partWordCache[ch * partitionWords + entryIdx] = _decodeMap[idx];
-                                    }
-                                    else
-                                    {
-                                        partitionIdx = partitionCount;
-                                        stage = _maxStages;
-                                        break;
-                                    }
+                for (var stage = 0; stage < _maxStages; stage++)
+                {
+                    for (int partitionIdx = 0, entryIdx = 0; partitionIdx < partitionCount; entryIdx++)
+                    {
+                        if (stage == 0)
+                        {
+                            for (var ch = 0; ch < vectorCount; ch++)
+                            {
+                                if (doNotDecodeVector != null && doNotDecodeVector[ch]) continue;
+
+                                var idx = _classBook.DecodeScalar(packet);
+                                if (idx >= 0 && idx < _decodeMap.Length)
+                                {
+                                    partWordCache[ch * partitionWords + entryIdx] = _decodeMap[idx];
+                                }
+                                else
+                                {
+                                    partitionIdx = partitionCount;
+                                    stage = _maxStages;
+                                    break;
                                 }
                             }
-                            for (var dimensionIdx = 0; partitionIdx < partitionCount && dimensionIdx < _classBook.Dimensions; dimensionIdx++, partitionIdx++)
+                        }
+                        for (var dimensionIdx = 0; partitionIdx < partitionCount && dimensionIdx < _classBook.Dimensions; dimensionIdx++, partitionIdx++)
+                        {
+                            var offset = _begin + partitionIdx * _partitionSize;
+                            for (var ch = 0; ch < vectorCount; ch++)
                             {
-                                var offset = _begin + partitionIdx * _partitionSize;
-                                for (var ch = 0; ch < vectorCount; ch++)
-                                {
-                                    if (doNotDecodeVector != null && doNotDecodeVector[ch]) continue;
+                                if (doNotDecodeVector != null && doNotDecodeVector[ch]) continue;
 
-                                    var idx = partWordCache[ch * partitionWords + entryIdx][dimensionIdx];
-                                    if ((_cascade[idx] & (1 << stage)) != 0)
+                                var idx = partWordCache[ch * partitionWords + entryIdx][dimensionIdx];
+                                if ((_cascade[idx] & (1 << stage)) != 0)
+                                {
+                                    var book = _books[idx][stage];
+                                    if (book != null)
                                     {
-                                        var book = _books[idx][stage];
-                                        if (book != null)
+                                        if (WriteVectors(book, packet, buffer, ch, offset, _partitionSize))
                                         {
-                                            if (WriteVectors(book, packet, buffer, ch, offset, _partitionSize))
-                                            {
-                                                // bad packet...  exit now and try to use what we already have
-                                                partitionIdx = partitionCount;
-                                                stage = _maxStages;
-                                                break;
-                                            }
+                                            // bad packet...  exit now and try to use what we already have
+                                            partitionIdx = partitionCount;
+                                            stage = _maxStages;
+                                            break;
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                }
-                finally
-                {
-                    ArrayPool<int[]>.Shared.Return(partWordCache);
                 }
             }
         }
@@ -222,31 +225,29 @@ namespace NVorbis
         {
             var res = residue[channel];
             var steps = partitionSize / codebook.Dimensions;
-            // Pooled: WriteVectors runs per channel x partition x stage, so a fresh alloc here would be a
+            // Reused: WriteVectors runs per channel x partition x stage, so a fresh alloc here would be a
             // per-decoded-packet allocation storm.
-            var entryCache = ArrayPool<int>.Shared.Rent(steps);
-            try
+            if (_entryCache.Length < steps)
             {
-                for (var i = 0; i < steps; i++)
-                {
-                    if ((entryCache[i] = codebook.DecodeScalar(packet)) == -1)
-                    {
-                        return true;
-                    }
-                }
-                for (var dim = 0; dim < codebook.Dimensions; dim++)
-                {
-                    for (var step = 0; step < steps; step++, offset++)
-                    {
-                        res[offset] += codebook[entryCache[step], dim];
-                    }
-                }
-                return false;
+                _entryCache = new int[steps];
             }
-            finally
+            var entryCache = _entryCache;
+
+            for (var i = 0; i < steps; i++)
             {
-                ArrayPool<int>.Shared.Return(entryCache);
+                if ((entryCache[i] = codebook.DecodeScalar(packet)) == -1)
+                {
+                    return true;
+                }
             }
+            for (var dim = 0; dim < codebook.Dimensions; dim++)
+            {
+                for (var step = 0; step < steps; step++, offset++)
+                {
+                    res[offset] += codebook[entryCache[step], dim];
+                }
+            }
+            return false;
         }
     }
 }
