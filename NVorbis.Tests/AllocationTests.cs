@@ -1,4 +1,6 @@
 using System;
+using System.Buffers;
+using System.Collections.Generic;
 using System.IO;
 using Xunit;
 
@@ -12,8 +14,13 @@ namespace NVorbis.Tests
     /// WHAT IS MEASURED. <see cref="GC.GetAllocatedBytesForCurrentThread"/> around a full sequential decode and
     /// around seeks, on a stream that has already been through three warm-up passes: the JIT has tiered up, both
     /// block sizes' MDCT tables exist, and the page index is built. It counts every byte the thread allocates
-    /// (the shared ArrayPool, the reused page buffer, the pooled floor data), so a regression anywhere in the
-    /// decode path shows up here, including in code that recycles buffers behind a pool.
+    /// (the reused page buffer, the floor data, the residue scratch), so a regression anywhere in the decode path
+    /// shows up here.
+    ///
+    /// WHY THE SHARED POOL IS EMPTIED FIRST. A decoder that rents from ArrayPool.Shared only looks allocation-free
+    /// while the pool has a buffer to spare. On .NET Framework the pool is one set of buckets for the whole process,
+    /// so whether it does depends on the other threads: this test used to fail at random with 280 bytes when other
+    /// tests were decoding at the same time (#89). With the pool empty, any rent in the measured pass allocates.
     ///
     /// WHY EXACTLY ZERO. ShyRed/NVorbis' fix/no-garbage-per-packet branch measured 0 bytes per warm read on 25
     /// files, and that is the number this port reaches on all the fixtures here (per read, per seek, mono, stereo,
@@ -61,6 +68,14 @@ namespace NVorbis.Tests
             }
 
             reader.SeekTo(0);
+
+            // After the seek, which decodes too and would leave its own buffers behind.
+            var held = new List<object>();
+            EmptySharedPool<int>(held);
+            EmptySharedPool<int[]>(held);
+            EmptySharedPool<float>(held);
+            EmptySharedPool<byte>(held);
+
             var before = GC.GetAllocatedBytesForCurrentThread();
             ReadAll();
             reader.SeekTo(0);
@@ -71,7 +86,25 @@ namespace NVorbis.Tests
             var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
             reader.ReadSamples(buffer, 0, buffer.Length);
 
+            GC.KeepAlive(held);
             Assert.Equal(0, allocated);
+        }
+
+        // Rents every size a decode could use until the pool has to allocate, and keeps what it rented.
+        private static void EmptySharedPool<T>(List<object> held)
+        {
+            for (var size = 16; size <= 8192; size *= 2)
+            {
+                long allocated;
+                do
+                {
+                    var before = GC.GetAllocatedBytesForCurrentThread();
+                    var array = ArrayPool<T>.Shared.Rent(size);
+                    allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+                    held.Add(array);
+                }
+                while (allocated == 0);
+            }
         }
     }
 }
